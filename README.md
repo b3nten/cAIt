@@ -141,7 +141,7 @@ let coding_tools = cait_tools::coding(workspace)?;
 
 The shell uses `/usr/bin/sandbox-exec` on macOS and `/usr/bin/bwrap` on Linux. Linux requires Bubblewrap with `--bind-fd` and `--disable-userns`, working user namespaces, and kernel support for the descriptor and syscall restrictions. If the launcher or a required restriction is unavailable, the call fails rather than running directly. Other platforms do not offer Bash.
 
-Each sandboxed command gets a private temporary directory, a minimal environment, no inherited standard input and no network access. The shell does not inherit developer toolchains, credentials or caches from your home directory. The sandbox limits elapsed time and captured output, not memory, disk usage or process count. It is not a VM. Run `cargo test -p cait-sandbox` on each deployment host to verify its local confinement behavior.
+Each sandboxed command gets a private temporary directory, a minimal environment, no inherited standard input and no network access. Common toolchains and build inputs are visible read-only: Rust (`~/.cargo/bin`, `~/.rustup` and the Cargo registry/git caches), plus present system/compiler locations such as `/opt/homebrew`, `/usr/local`, `/Library/Developer/CommandLineTools` or Xcode, `/usr/include`, and Linux `/usr`, `/bin`, `/lib`, `/etc/ld.so.cache` and `/etc/alternatives`. `HOME` and a writable `CARGO_HOME` point into the private temporary directory so builds do not write to the host home or caches. Credentials, the rest of the home directory, other caches and environment variables remain hidden. The sandbox limits elapsed time and captured output, not memory, disk usage or process count. It is not a VM. Run `cargo test -p cait-sandbox` on each deployment host to verify its local confinement behavior.
 
 ## Server boundaries
 
@@ -163,17 +163,24 @@ Example `config.ron` with a separate title model, reviewer and optional host com
     review_model: Some((provider: "deepseek", model: "deepseek-flash")),
     compaction: (threshold_percent: Some(75), tail_tokens: Some(16000)),
     coding_workspace: Some("/absolute/project/path"),
+    sandbox_paths: ["/opt/local/toolchain"],
     host_commands: {"platform": ["/usr/bin/uname", "-s"]},
 )
 ```
 
-`host_commands` enables named `uname` or `date` probes. It is disabled by default. The agent can select a name but cannot supply arguments; probes run outside the sandbox with a minimal fixed command.
+`sandbox_paths` lists extra host directories exposed read-only in the workspace sandbox. Each entry must be an absolute existing path; the directory and its `bin` subdirectory (when present) are readable and executable, and `bin` (or the directory itself when it has no `bin`) is added to `PATH`. Credentials and the rest of the home directory stay hidden. `host_commands` enables named `uname` or `date` probes. It is disabled by default. The agent can select a name but cannot supply arguments; probes run outside the sandbox with a minimal fixed command.
 
 ### System prompts
 
 `prompt.md` in the config directory replaces the system prompt for `cait chat`, and `ask.md` replaces the shorter one `cait ask` uses. Without them Cait uses its built-in prompts. An empty file means a deliberately blank prompt; a file that exists but cannot be read is an error rather than a silent fallback. A system prompt set by an API client (`SessionOptions.system`) wins over `prompt.md`.
 
 A chat system prompt ends with a machine-written `<environment>` block naming the current UTC time and the model, rendered when the thread opens. While the thread lives, the model is kept current by the same `<environment>` block, added to the first request of a turn and only when the time or the model has changed since the model was last told. Neither copy is written to the history: the transcript and SQLite hold only what the user and the model said. Editing `prompt.md` affects the next thread opened, not a thread already running.
+
+### Skills
+
+Skills are folders holding a `SKILL.md` with instructions for a particular kind of task. Cait looks in `<config_dir>/skills` (by default `~/.config/cait/skills`) and, at the workspace root, in `.agents/skills` and `.skills`. Later roots win when names collide, so a workspace skill overrides a user skill and `.skills` overrides `.agents/skills`. Only the first `---` frontmatter block is read, and only `name` and `description` from it; without a name the folder name is used, and entries without a readable non-empty body are ignored.
+
+The model sees the skill names and descriptions in the `skill` tool's description and loads a skill by name. The tool returns `SKILL.md` and, when passed a `file` path relative to the skill's folder, any other file in that folder. Reads stay inside the skill's folder and reject absolute paths, parent traversal and symlinks. The tool is read-only, needs no approval and is only offered when at least one skill is found. Discovery runs when a thread opens, so adding or editing skills applies to the next thread opened.
 
 ### Session permissions
 
@@ -186,7 +193,7 @@ A chat system prompt ends with a machine-written `<environment>` block naming th
 
 Approval requests appear in a dialog over the chat. When the reviewer asks for confirmation, its reason is shown with the request. Review the path or command, using the arrow keys or mouse wheel to scroll long requests to the end. Click **Approve** or press Ctrl-Y to allow that call once. Click **Deny** or press Ctrl-N or Esc to refuse it. Unanswered requests expire after two minutes. The toggle applies to all threads in the session, survives restarts and does not approve pending requests. API clients can change it with `client.set_auto_approve(session.id, enabled)`.
 
-The reviewer is told what the sandbox withholds: only the workspace and a private temporary directory are writable, only a fixed set of system paths is readable, and the sandbox has no home directory, user toolchains, package caches, inherited environment or network access. A request to run `cargo`, tests or other host-installed tools outside the sandbox is therefore not treated as suspicious by itself; the reviewer judges the command and its effects instead.
+The reviewer is told what the sandbox withholds: only the workspace and a private temporary directory are writable, only a fixed set of system paths and read-only toolchain locations (Rustup/Cargo toolchains and Cargo caches, plus present compiler prefixes) are readable, and the sandbox has no network access, no access to the rest of the home directory, credentials, other caches or inherited environment. A request to run `cargo` updates, package installs, network-dependent tests or other host-installed tools outside the sandbox is therefore not treated as suspicious by itself; the reviewer judges the command and its effects instead.
 
 **Enable only for trusted work.** Unsandboxed commands run as your OS user and can read secrets, delete files and send data over the network. File contents and command output can reach the model and saved history. Turning auto-approval off does not stop a command already running or undo changes. A reviewer denial or a failure to reach the reviewer does not bypass these boundaries.
 

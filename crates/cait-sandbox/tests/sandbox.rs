@@ -25,7 +25,8 @@ async fn confines_paths_environment_and_input() {
         .run(
             r#"
         set -e
-        [[ $PATH == /usr/bin:/bin && $HOME == "$TMPDIR" && -z ${USER+x} ]]
+        [[ $PATH == /usr/bin:/bin || $PATH == /usr/bin:/bin:* ]]
+        [[ $HOME == "$TMPDIR" && $CARGO_HOME == "$HOME/.cargo" && -z ${USER+x} ]]
         if read -r line; then exit 4; fi
         echo ok > created
         echo private > "$TMPDIR/owned"
@@ -47,6 +48,82 @@ async fn confines_paths_environment_and_input() {
     assert!(!tmp.path().join("write").exists());
     #[cfg(target_os = "macos")]
     assert!(!std::path::Path::new(&out.text).exists());
+}
+
+#[tokio::test]
+async fn configured_read_paths_are_visible_on_path_and_stay_read_only() {
+    let (tmp, _) = fixture();
+    let sandbox = Sandbox::new(tmp.path().join("work (\"test\")")).unwrap();
+    let extra = tmp.path().join("tool chain");
+    fs::create_dir_all(extra.join("bin")).unwrap();
+    fs::create_dir_all(extra.join("share")).unwrap();
+    fs::write(extra.join("share/data"), "tool data").unwrap();
+    let script = extra.join("bin/greet");
+    fs::write(&script, "#!/bin/sh\nprintf 'hello from tool'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let extra = extra.canonicalize().unwrap();
+    let sandbox = sandbox
+        .with_read_paths(std::slice::from_ref(&extra))
+        .unwrap();
+
+    let out = sandbox
+        .run(
+            &format!("greet && cat '{}/share/data'", extra.display()),
+            ".",
+            LIMIT,
+            4096,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{}", out.text);
+    assert_eq!(out.text, "hello from tooltool data");
+
+    let out = sandbox
+        .run(
+            &format!("echo bad > '{}/share/write'", extra.display()),
+            ".",
+            LIMIT,
+            1024,
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.exit_code, Some(0));
+    assert!(!extra.join("share/write").exists());
+
+    let sandbox = fixture().1;
+    assert!(sandbox.with_read_paths(&["relative".into()]).is_err());
+    assert!(
+        fixture()
+            .1
+            .with_read_paths(&[extra.join("missing")])
+            .is_err()
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn default_rust_toolchain_is_visible_when_installed() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let cargo = std::path::PathBuf::from(home).join(".cargo/bin/cargo");
+    if !cargo.exists() {
+        return;
+    }
+    let (_tmp, sandbox) = fixture();
+    let out = sandbox
+        .run(
+            "cargo --version && rustc --version",
+            ".",
+            Duration::from_secs(30),
+            4096,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{}", out.text);
+    assert!(out.text.starts_with("cargo "), "{}", out.text);
+    assert!(out.text.contains("rustc "), "{}", out.text);
 }
 
 #[tokio::test]

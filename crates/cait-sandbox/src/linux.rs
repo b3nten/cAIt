@@ -9,9 +9,16 @@ use std::{
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use tokio::process::Command;
 
-use crate::Sandbox;
+use crate::{Access, Sandbox};
 
 pub const BOOTSTRAP: &str = r#"printf '\001'; exec /bin/bash --noprofile --norc -c -- "$1""#;
+
+pub fn discover(access: &mut Access) {
+    if let Some(root) = access.allow_dir("/home/linuxbrew/.linuxbrew") {
+        let _ = access.allow_bin(root.join("bin"));
+    }
+    let _ = access.allow_bin("/usr/local/bin");
+}
 
 pub fn temp(_: &File) -> &Path {
     Path::new("/tmp")
@@ -45,7 +52,20 @@ fn network_filter() -> io::Result<File> {
     Ok(file)
 }
 
-pub fn launcher(sandbox: &Sandbox, cwd: &Path) -> io::Result<(Command, File)> {
+fn already_bound(path: &Path) -> bool {
+    [
+        "/usr",
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+        "/etc/alternatives",
+    ]
+    .iter()
+    .any(|base| path.starts_with(base))
+}
+
+pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(Command, File)> {
     let filter = network_filter()?;
     let filter_fd = filter.as_raw_fd();
     let root_fd = sandbox.directory.as_raw_fd();
@@ -54,49 +74,70 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path) -> io::Result<(Command, File)> {
     }
     let relative = cwd.strip_prefix(&sandbox.root).map_err(io::Error::other)?;
     let mut cmd = Command::new("/usr/bin/bwrap");
-    cmd.current_dir("/")
-        .stdin(Stdio::null())
-        .args([
-            "--unshare-user",
-            "--disable-userns",
-            "--unshare-pid",
-            "--as-pid-1",
-            "--unshare-net",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--new-session",
-            "--die-with-parent",
-            "--cap-drop",
-            "ALL",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--perms",
-            "0700",
-            "--tmpfs",
-            "/tmp",
-            "--bind-fd",
-            &root_fd.to_string(),
-            "/workspace",
-            "--remount-ro",
-            "/",
-            "--seccomp",
-            &filter_fd.to_string(),
-            "--chdir",
-        ])
+    cmd.current_dir("/").stdin(Stdio::null()).args([
+        "--unshare-user",
+        "--disable-userns",
+        "--unshare-pid",
+        "--as-pid-1",
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--new-session",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+        "--ro-bind-try",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.cache",
+        "--ro-bind-try",
+        "/etc/alternatives",
+        "/etc/alternatives",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--perms",
+        "0700",
+        "--tmpfs",
+        "/tmp",
+    ]);
+    for path in &access.read_paths {
+        if path.starts_with(&sandbox.root) || already_bound(path) {
+            continue;
+        }
+        cmd.arg("--ro-bind").arg(path).arg(path);
+    }
+    if access.cargo_registry.is_some() || access.cargo_git.is_some() {
+        cmd.args(["--dir", "/tmp/.cargo"]);
+        if let Some(registry) = &access.cargo_registry {
+            cmd.arg("--ro-bind")
+                .arg(registry)
+                .arg("/tmp/.cargo/registry");
+        }
+        if let Some(git) = &access.cargo_git {
+            cmd.arg("--ro-bind").arg(git).arg("/tmp/.cargo/git");
+        }
+    }
+    cmd.arg("--bind-fd")
+        .arg(&root_fd.to_string())
+        .arg("/workspace")
+        .arg("--remount-ro")
+        .arg("/")
+        .arg("--seccomp")
+        .arg(&filter_fd.to_string())
+        .arg("--chdir")
         .arg(Path::new("/workspace").join(relative))
         .arg("--");
     unsafe {

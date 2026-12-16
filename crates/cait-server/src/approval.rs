@@ -76,7 +76,10 @@ impl Reviewed {
     }
 
     fn reviewed(name: &str) -> bool {
-        matches!(name, "read" | "write" | "edit" | "bash" | "host_info")
+        matches!(
+            name,
+            "read" | "write" | "edit" | "bash" | "host_info" | "skill"
+        )
     }
 
     fn route(&self, call: &mut ToolCall) -> Result<Route<'_>, ToolError> {
@@ -133,6 +136,11 @@ impl Reviewed {
                 executor: self.inner.as_ref(),
                 gate: Gate::AutoOrHuman,
                 reason: "host probe outside the sandbox",
+            }),
+            "skill" => Ok(Route {
+                executor: self.inner.as_ref(),
+                gate: Gate::Open,
+                reason: "skill content from the thread's indexed skills",
             }),
             _ => Ok(Route {
                 executor: self.inner.as_ref(),

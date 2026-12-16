@@ -84,7 +84,7 @@ impl Server {
             (Some(path), None) => {
                 let workspace = self.workspace(path, false)?;
                 read_only_root = Some(workspace.path().to_owned());
-                Self::read_only(workspace)?
+                self.read_only(workspace)?
             }
             (None, Some(path)) => {
                 let workspace = self.workspace(path, true)?;
@@ -148,7 +148,7 @@ impl Server {
             .and_then(|roots| roots.read_only_root.as_deref())
             && (directory.starts_with(root) || root.starts_with(directory))
         {
-            return Self::read_only(workspace);
+            return self.read_only(workspace);
         }
         // Reuse the pinned legacy executor for the explicitly trusted root.
         // Never rebuild host scripts from a client-selected directory.
@@ -160,16 +160,20 @@ impl Server {
         self.coding(workspace)
     }
 
-    fn read_only(workspace: Workspace) -> io::Result<WorkspaceTools> {
-        Toolbox::new()
-            .with(Read::new(workspace))
-            .map(WorkspaceTools::confined)
-            .map_err(io::Error::other)
+    fn read_only(&self, workspace: Workspace) -> io::Result<WorkspaceTools> {
+        let mut tools = Toolbox::new()
+            .with(Read::new(workspace.clone()))
+            .map_err(io::Error::other)?;
+        crate::skills::register(self.config_dir(), &workspace, &mut tools)
+            .map_err(io::Error::other)?;
+        Ok(WorkspaceTools::confined(tools))
     }
 
     fn coding(&self, workspace: Workspace) -> io::Result<WorkspaceTools> {
         let config = self.config();
-        let sandbox = cait_tools::Sandbox::new(workspace.path()).map_err(io::Error::other)?;
+        let sandbox = cait_tools::Sandbox::new(workspace.path())
+            .and_then(|sandbox| sandbox.with_read_paths(&config.sandbox_paths))
+            .map_err(io::Error::other)?;
         #[cfg(unix)]
         if !workspace
             .matches_root(&sandbox.root_metadata().map_err(io::Error::other)?)
@@ -179,6 +183,8 @@ impl Server {
         }
         let mut tools =
             cait_tools::scoped_files(workspace.clone(), false).map_err(io::Error::other)?;
+        crate::skills::register(self.config_dir(), &workspace, &mut tools)
+            .map_err(io::Error::other)?;
         let mut host = None;
         let external = if config.read_only_workspace.is_none() {
             #[cfg(unix)]
@@ -273,6 +279,52 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn configured_sandbox_paths_are_exposed_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let bin = extra.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("probe-tool");
+        std::fs::write(&script, "#!/bin/sh\nprintf configured\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Config {
+            coding_workspace: Some(project.path().into()),
+            sandbox_paths: vec![extra.path().into()],
+            ..Config::default()
+        }
+        .save(&dir.path().join(Config::FILE_NAME))
+        .unwrap();
+        let server = Server::load_or_init_in(dir.path())
+            .unwrap()
+            .with_configured_workspace()
+            .unwrap();
+        let tools = server.workspaces.unwrap().legacy.local;
+        let call = ToolCall::new("1", "bash", json!({"command": "probe-tool"}));
+        let result = tools.execute(&call, &ToolContext::default()).await;
+        assert_eq!(result.text(), "configured", "{result:?}");
+
+        Config {
+            coding_workspace: Some(project.path().into()),
+            sandbox_paths: vec!["relative".into()],
+            ..Config::default()
+        }
+        .save(&dir.path().join(Config::FILE_NAME))
+        .unwrap();
+        assert!(
+            Server::load_or_init_in(dir.path())
+                .unwrap()
+                .with_configured_workspace()
+                .is_err()
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -41,6 +41,9 @@ pub struct Config {
     pub compaction: CompactionPolicy,
     pub read_only_workspace: Option<PathBuf>,
     pub coding_workspace: Option<PathBuf>,
+    /// Extra host directories exposed read-only in the workspace sandbox. Each
+    /// directory and its `bin` subdirectory (when present) are added to PATH.
+    pub sandbox_paths: Vec<PathBuf>,
     pub host_commands: BTreeMap<String, Vec<String>>,
 }
 
@@ -53,6 +56,7 @@ impl Default for Config {
             compaction: CompactionPolicy::default(),
             read_only_workspace: None,
             coding_workspace: None,
+            sandbox_paths: Vec::new(),
             host_commands: BTreeMap::new(),
         }
     }
@@ -164,6 +168,16 @@ mod tests {
                 model: "deepseek-flash".into(),
             })
         );
+    }
+
+    #[test]
+    fn sandbox_paths_are_extra_read_only_toolchain_roots() {
+        let config = Config::parse(r#"(sandbox_paths: ["/opt/local/toolchain"])"#).unwrap();
+        assert_eq!(
+            config.sandbox_paths,
+            vec![PathBuf::from("/opt/local/toolchain")]
+        );
+        assert!(Config::default().sandbox_paths.is_empty());
     }
 
     #[test]

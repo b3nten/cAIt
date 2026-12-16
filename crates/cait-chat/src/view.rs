@@ -317,17 +317,24 @@ impl App {
         } else {
             "Auto-approve OFF"
         };
-        let space = (area.width as usize).saturating_sub(approval.width() + 9);
+        let reasoning = self.options.reasoning.map(|level| level.to_string());
+        let reserved =
+            approval.width() + 9 + reasoning.as_deref().map_or(0, |level| level.width() + 3);
+        let space = (area.width as usize).saturating_sub(reserved);
         let model = clip(
             &self.options.model,
             space.saturating_sub(title.width().min(space / 2)),
         );
         let title = clip(title, space.saturating_sub(model.width()));
-        for (text, page, style) in [
+        let mut segments = vec![
             (title.as_str(), Page::Sessions, gold),
             (model.as_str(), Page::Model, gold),
-            (approval, Page::AutoApprove, gold),
-        ] {
+        ];
+        if let Some(reasoning) = &reasoning {
+            segments.push((reasoning.as_str(), Page::Reasoning, dim));
+        }
+        segments.push((approval, Page::AutoApprove, gold));
+        for (text, page, style) in segments {
             button(frame, &mut area, " · ", gold);
             self.hits
                 .push((button(frame, &mut area, text, style), page));
@@ -345,12 +352,6 @@ impl App {
             self.hits.push((
                 button(frame, &mut area, " · offline", Style::new().fg(RED)),
                 Page::Reconnect,
-            ));
-        }
-        if let Some(reasoning) = self.options.reasoning {
-            self.hits.push((
-                button(frame, &mut area, &format!(" · {reasoning}"), dim),
-                Page::Reasoning,
             ));
         }
     }
@@ -717,7 +718,7 @@ mod tests {
     use std::time::Instant;
 
     use cait_client::{Client, Endpoint, SessionInfo, SessionOptions, WorkspaceInfo};
-    use cait_core::{Message, Usage};
+    use cait_core::{Message, Reasoning, Usage};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn chat(title: &str) -> App {
@@ -793,6 +794,23 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
             .collect();
         assert_eq!(usage.trim_end(), "/project · 49% context");
+    }
+
+    #[test]
+    fn reasoning_sits_on_the_top_bar_after_the_model() {
+        let mut app = chat("Notes");
+        app.options.reasoning = Some(Reasoning::High);
+        let screen = rows(&mut app, 60, 12);
+        assert_eq!(
+            screen[0].trim_end(),
+            "Cait · Notes · model · high · Auto-approve OFF"
+        );
+        assert_eq!(screen[1].trim_end(), "/project");
+        assert!(
+            app.hits
+                .iter()
+                .any(|(rect, page)| rect.y == 0 && *page == Page::Reasoning)
+        );
     }
 
     #[test]

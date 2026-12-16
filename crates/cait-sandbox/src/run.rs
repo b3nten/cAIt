@@ -54,16 +54,20 @@ impl Sandbox {
             return Err(io::ErrorKind::NotADirectory.into());
         }
 
-        let (mut launcher, scratch) = platform::launcher(self, &cwd)?;
+        let (mut launcher, scratch) = platform::launcher(self, &cwd, &self.access)?;
         let (reader, writer) = io::pipe()?;
         let mut pipe = Receiver::from_owned_fd(reader.into())?;
         launcher
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", self.access.path_env())
             .env("LC_ALL", "C")
             .env("HOME", platform::temp(&scratch))
             .env("TMPDIR", platform::temp(&scratch))
-            .args(["/bin/bash", "--noprofile", "--norc", "-c"]);
+            .env("CARGO_HOME", platform::temp(&scratch).join(".cargo"));
+        for (key, value) in &self.access.env {
+            launcher.env(key, value);
+        }
+        launcher.args(["/bin/bash", "--noprofile", "--norc", "-c"]);
         launcher.arg(platform::BOOTSTRAP).arg("bash").arg(command);
         #[cfg(target_os = "macos")]
         platform::verify_identity(&mut launcher, self, &cwd)?;

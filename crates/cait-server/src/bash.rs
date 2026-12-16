@@ -76,16 +76,21 @@ impl Tool for Bash {
         let description = if self.unsandboxed.is_some() {
             properties["unsandboxed"] = json!({
                 "type": "boolean",
-                "description": "Request running the command outside the sandbox with the user's OS permissions. Approval is still required and can be denied.",
+                "description": "Request running the command outside the sandbox with the user's OS permissions and environment (network, the full home directory, toolchains and caches). Approval is still required and can be denied.",
                 "default": false
             });
             "Run Bash in the workspace sandbox without network access. Output is bounded. \
-                Use read, write and edit for file contents. Set unsandboxed to true only when \
-                the task requires host access; it requests execution outside the sandbox and \
-                still needs approval. Never retry a denied command or bypass a restriction."
+                Use read, write and edit for file contents. The sandbox exposes common toolchains \
+                (cargo and rustc, Homebrew, Xcode/CommandLineTools when present) and the Cargo \
+                registry cache read-only; credentials, the rest of the home directory, other \
+                caches and network remain hidden. Set unsandboxed to true when the command needs \
+                network access, package installs, writes outside the workspace or scratch, or a \
+                tool missing from the sandbox; it runs with the user's environment, still requires \
+                approval and can be denied. Never retry a denied command or bypass a restriction."
         } else {
             "Run Bash in the workspace sandbox without network access. Output is bounded. \
-                Use read, write and edit for file contents."
+                Use read, write and edit for file contents. Unsandboxed host execution is not \
+                available in this workspace."
         };
         ToolSpec {
             name: "bash".into(),
@@ -116,7 +121,15 @@ impl Tool for Bash {
         if let Some(timeout) = args.timeout {
             request["timeout"] = json!(timeout);
         }
-        self.sandboxed.execute(&request, ctx).await
+        let mut output = self.sandboxed.execute(&request, ctx).await?;
+        if self.unsandboxed.is_some() && output.exit_code == Some(127) {
+            output.text.push_str(
+                "\n[command not found in the sandbox: PATH is /usr/bin:/bin plus exposed \
+                 toolchain bin directories, and unexposed tools are not visible. If it exists \
+                 on the host, retry with unsandboxed: true; approval is still required.]",
+            );
+        }
+        Ok(output)
     }
 }
 
@@ -140,6 +153,8 @@ mod tests {
         let spec = bash.spec();
         assert_eq!(spec.name, "bash");
         assert!(spec.schema["properties"].get("unsandboxed").is_some());
+        assert!(spec.description.contains("cargo"));
+        assert!(spec.description.contains("unsandboxed"));
         assert!(spec.schema["properties"].get("workdir").is_none());
         assert!(spec.schema["properties"].get("max_output_bytes").is_none());
         let ctx = ToolContext::default();
@@ -172,12 +187,36 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_missing_sandboxed_command_points_at_unsandboxed_execution() {
+        let command = "cait-test-definitely-missing-command";
+        let ctx = ToolContext::default();
+
+        let (bash, _root) = tool(true);
+        let result = bash
+            .execute(&json!({"command": command}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(127));
+        assert!(result.text.contains("unsandboxed: true"), "{}", result.text);
+
+        let (bash, _root) = tool(false);
+        let result = bash
+            .execute(&json!({"command": command}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(127));
+        assert!(!result.text.contains("unsandboxed"), "{}", result.text);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn unsandboxed_is_omitted_and_denied_without_host_access() {
         let (bash, _root) = tool(false);
         let spec = bash.spec();
         assert_eq!(spec.name, "bash");
         assert!(spec.schema["properties"].get("unsandboxed").is_none());
         let ctx = ToolContext::default();
+        assert!(spec.description.contains("not available"));
         assert!(matches!(
             bash.execute(&json!({"command":"true", "unsandboxed": true}), &ctx)
                 .await,

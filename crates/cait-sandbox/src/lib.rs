@@ -1,4 +1,6 @@
 use std::{
+    env,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -19,6 +21,22 @@ mod run;
 pub struct Sandbox {
     root: PathBuf,
     directory: Arc<File>,
+    access: Access,
+}
+
+/// Host resources made visible read-only inside the sandbox. Credentials and
+/// the rest of the home directory stay hidden.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Access {
+    /// Existing canonical paths allowed for reading and execution.
+    pub(crate) read_paths: Vec<PathBuf>,
+    /// Existing canonical directories added after `/usr/bin:/bin` in PATH.
+    pub(crate) path_dirs: Vec<PathBuf>,
+    /// Extra environment variables for visible toolchains.
+    pub(crate) env: Vec<(OsString, OsString)>,
+    /// Host Cargo registry and git caches mapped into the scratch Cargo home.
+    pub(crate) cargo_registry: Option<PathBuf>,
+    pub(crate) cargo_git: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -48,6 +66,7 @@ impl Sandbox {
             Ok(Self {
                 root,
                 directory: Arc::new(directory),
+                access: Access::discover(),
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -59,6 +78,49 @@ impl Sandbox {
 
     pub fn root_metadata(&self) -> io::Result<fs::Metadata> {
         self.directory.metadata()
+    }
+
+    /// Expose additional host directories read-only inside the sandbox. Each
+    /// directory and its `bin` subdirectory (when present) become executable;
+    /// `bin` (or the directory itself when it has no `bin`) is added to PATH.
+    pub fn with_read_paths(mut self, paths: &[PathBuf]) -> io::Result<Self> {
+        for path in paths {
+            if !path.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("sandbox path must be absolute: {}", path.display()),
+                ));
+            }
+            let canonical = path.canonicalize().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("sandbox path {}: {error}", path.display()),
+                )
+            })?;
+            if canonical.is_dir() {
+                self.access.add_read(canonical.clone());
+                let bin = canonical.join("bin");
+                let path_dir = if bin.is_dir() {
+                    let bin = bin.canonicalize()?;
+                    self.access.add_read(bin.clone());
+                    bin
+                } else {
+                    canonical
+                };
+                self.access.add_path(path_dir);
+            } else if canonical.is_file() {
+                self.access.add_read(canonical);
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "sandbox path is not a file or directory: {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(self)
     }
 
     pub async fn run(
@@ -107,4 +169,87 @@ impl Sandbox {
         }
         Ok(())
     }
+}
+
+impl Access {
+    fn discover() -> Self {
+        let mut access = Self::default();
+        let home = env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+
+        let cargo_home = env::var_os("CARGO_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
+        if let Some(cargo_home) = cargo_home {
+            if let Some(bin) = canonical_dir(cargo_home.join("bin")) {
+                access.add_read(bin.clone());
+                access.add_path(bin);
+            }
+            if let Some(registry) = canonical_dir(cargo_home.join("registry")) {
+                access.add_read(registry.clone());
+                access.cargo_registry = Some(registry);
+            }
+            if let Some(git) = canonical_dir(cargo_home.join("git")) {
+                access.add_read(git.clone());
+                access.cargo_git = Some(git);
+            }
+        }
+
+        let rustup_home = env::var_os("RUSTUP_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".rustup")));
+        if let Some(rustup_home) = rustup_home.and_then(canonical_dir) {
+            access.add_read(rustup_home.clone());
+            access.set_env("RUSTUP_HOME", rustup_home.into_os_string());
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        platform::discover(&mut access);
+        access
+    }
+
+    fn add_read(&mut self, path: PathBuf) {
+        if self.read_paths.iter().any(|known| path.starts_with(known)) {
+            return;
+        }
+        self.read_paths.retain(|known| !known.starts_with(&path));
+        self.read_paths.push(path);
+    }
+
+    fn add_path(&mut self, path: PathBuf) {
+        if !self.path_dirs.contains(&path) {
+            self.path_dirs.push(path);
+        }
+    }
+
+    fn set_env(&mut self, key: &str, value: impl Into<OsString>) {
+        self.env.push((OsString::from(key), value.into()));
+    }
+
+    pub(crate) fn allow_dir(&mut self, path: impl AsRef<Path>) -> Option<PathBuf> {
+        let path = canonical_dir(path)?;
+        self.add_read(path.clone());
+        Some(path)
+    }
+
+    pub(crate) fn allow_bin(&mut self, path: impl AsRef<Path>) -> Option<PathBuf> {
+        let path = canonical_dir(path)?;
+        self.add_read(path.clone());
+        self.add_path(path.clone());
+        Some(path)
+    }
+
+    fn path_env(&self) -> OsString {
+        let mut dirs: Vec<&OsStr> = vec![OsStr::new("/usr/bin"), OsStr::new("/bin")];
+        dirs.extend(self.path_dirs.iter().map(|path| path.as_os_str()));
+        env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
+    }
+}
+
+fn canonical_dir(path: impl AsRef<Path>) -> Option<PathBuf> {
+    let path = path.as_ref().canonicalize().ok()?;
+    path.is_dir().then_some(path)
 }

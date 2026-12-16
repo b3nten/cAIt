@@ -6,6 +6,7 @@ mod host;
 mod registry;
 mod review;
 mod sessions;
+mod skills;
 mod status;
 mod store;
 mod title;
