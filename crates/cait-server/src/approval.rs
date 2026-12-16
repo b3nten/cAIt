@@ -78,7 +78,7 @@ impl Reviewed {
     fn reviewed(name: &str) -> bool {
         matches!(
             name,
-            "read" | "write" | "edit" | "bash" | "host_info" | "skill"
+            "read" | "write" | "edit" | "view_image" | "bash" | "host_info" | "skill"
         )
     }
 
@@ -91,7 +91,7 @@ impl Reviewed {
             });
         }
         match call.name.as_str() {
-            "read" | "write" | "edit" => {
+            "read" | "write" | "edit" | "view_image" => {
                 if let Some(external) = &self.external
                     && external.prepare(call)?
                 {

@@ -221,15 +221,26 @@ impl Message {
     }
 
     /// The answers to the calls of the message before it.
+    ///
+    /// Pixels a tool returned ride beside its result as [`Part::Image`], after
+    /// every tool result so providers that require all results in one block
+    /// still see them first. The image is moved out of the result's output so
+    /// the bytes are stored once.
     pub fn answers(results: Vec<ToolResult>) -> Self {
         debug_assert!(
             results.iter().all(|result| !result.id.is_empty()),
             "a tool result must name the call it answers"
         );
-        Self::new(
-            Role::Tool,
-            results.into_iter().map(Part::ToolResult).collect(),
-        )
+        let mut parts = Vec::with_capacity(results.len());
+        let mut images = Vec::new();
+        for mut result in results {
+            if let Some(image) = result.output.image.take() {
+                images.push(Part::Image(image));
+            }
+            parts.push(Part::ToolResult(result));
+        }
+        parts.extend(images);
+        Self::new(Role::Tool, parts)
     }
 
     pub fn with_part(mut self, part: Part) -> Self {
@@ -358,6 +369,29 @@ mod tests {
         assert!(answer.is_tool_answer());
         assert_eq!(answer.tool_results().next().unwrap().status, ToolStatus::Ok);
         assert!(!answer.is_tool_use());
+    }
+
+    #[test]
+    fn a_tools_image_rides_beside_its_result_as_a_message_part() {
+        let mut output = ToolOutput::text("[image: pic.png 1KB 4x2]");
+        output.image = Some(Image {
+            media_type: "image/png".to_string(),
+            data: vec![1, 2, 3],
+        });
+        let answer = Message::answers(vec![
+            ToolResult::ok("c1", "view_image", output),
+            ToolResult::ok("c2", "read", ToolOutput::text("ok")),
+        ]);
+        let results: Vec<_> = answer.tool_results().collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].text(), "[image: pic.png 1KB 4x2]");
+        assert!(results[0].output.image.is_none());
+        assert!(matches!(
+            answer.parts.last(),
+            Some(Part::Image(image)) if image.media_type == "image/png" && image.data == [1, 2, 3]
+        ));
+        assert!(matches!(answer.parts[0], Part::ToolResult(_)));
+        assert!(matches!(answer.parts[1], Part::ToolResult(_)));
     }
 
     #[test]

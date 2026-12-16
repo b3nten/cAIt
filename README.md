@@ -6,7 +6,7 @@ Pick the smallest layer that owns the work you need. Only the server needs a run
 | --- | --- |
 | `cait-core` | `Model`, `CompletionRequest`, streaming, messages, async `Tool` and `ToolExecutor` |
 | `cait-agent` | One step, a bounded run, or a live conversation with a mailbox and supervisor |
-| `cait-tools` | `Read`, `Write`, `Edit` and sandboxed `Bash`, all implementing `cait_core::Tool` |
+| `cait-tools` | `Read`, `ViewImage`, `Write`, `Edit` and sandboxed `Bash`, all implementing `cait_core::Tool` |
 | `cait-sandbox` | Restricted subprocess execution independent of the agent and model |
 | `cait-client` | A remote `Model` or an attachment to a server-managed conversation |
 | `cait-protocol` | Shared HTTP, SSE and WebSocket messages |
@@ -90,7 +90,7 @@ cargo run -- server down
 
 The [calendar example](crates/cait-agent/examples/calendar.rs) captures application state in a tool without a workspace. `Agent::step(&messages)` returns the authoritative assistant message and optional tool answers. Append both before the next step.
 
-`Agent::run(prompt)` and spawned conversations allow 1,024 rounds per turn by default. If the model still needs another round, Cait asks for a final answer without tools, including any unfinished work. `Run::rounds` includes this extra request. The separate 10-minute timeout covers the entire turn. Use `AgentBuilder::limits` to change either default.
+`Agent::run(prompt)` and spawned conversations allow 1,024 rounds per turn by default. If the model still needs another round, Cait asks for a final answer without tools, including any unfinished work. `Run::rounds` includes this extra request. The separate 10-minute timeout covers the entire turn. Use `AgentBuilder::limits` to change either default; `None` removes the limit. The server defaults both limits to unlimited and reads them from `max_turns` (rounds per turn) and `max_duration` (seconds) in `config.ron`.
 
 `agent.spawn()` returns a conversation handle. Use `say` to queue a turn, `interject` to steer, `drop_queued` to remove a pending message by its `QueueId`, `retry` to resume the last interrupted turn, and `next` to read ordered events. `EventKind::QueueUpdated` carries the current pending list and `EventKind::TurnFinished` reports each turn's outcome. Persist committed messages, not streaming deltas. Children only receive tools explicitly named in `SpawnSpec::with_tools`.
 
@@ -135,7 +135,7 @@ let file_tools = cait_tools::files(workspace.clone())?;
 let coding_tools = cait_tools::coding(workspace)?;
 ```
 
-`files` adds atomic writes and targeted edits to `read`. File tools accept relative paths, reject parent traversal and links, and open files relative to a pinned workspace directory on Unix. Reads are limited to 64 MiB. Choose the root yourself, not from model input. Use a dedicated project directory without secrets, sensitive mounts or untrusted concurrent writers.
+`files` adds atomic writes and targeted edits to `read`, plus `view_image` for png, jpeg, gif and webp files. `view_image` returns the image as vision input alongside the tool result; oversized images are downscaled and re-encoded, and animated gif/webp keep only the first frame. File tools accept relative paths, reject parent traversal and links, and open files relative to a pinned workspace directory on Unix. Text reads are limited to 64 MiB and images to 50 MiB. Choose the root yourself, not from model input. Use a dedicated project directory without secrets, sensitive mounts or untrusted concurrent writers.
 
 `coding` also grants Bash. This lets the model modify or delete project files, including repository configuration. Review changes before running anything from that directory outside confinement. The standalone `cait_tools::bash` tool has no unsandboxed or background mode; the server wraps it with the unified `bash` tool that can request unsandboxed execution through approval. Calls default to 120 seconds and 40,000 captured bytes, with ceilings of 600 seconds and 1,000,000 bytes. Use `files` when a shell is unnecessary.
 
@@ -152,6 +152,8 @@ Under `$XDG_CONFIG_HOME/cait` or `~/.config/cait`, `storage/cait.sqlite3` holds 
 The CLI server binds tools to each session's canonical workspace directory, never the daemon's working directory. Different paths resolving to the same directory share one workspace. Use a project directory separate from server configuration and storage. Embedders opt in via `with_configured_workspace()`. Legacy unbound sessions have no tools unless a fallback `read_only_workspace` or `coding_workspace` is configured.
 
 In `config.ron`, `title_model: Current` uses the chat model (default). Use `title_model: Disabled` to avoid the extra request, or `Named` to send the excerpts to a specific provider and model. `review_model` names the provider and model used to review approval-gated tool calls when auto-approval is on; when omitted, the thread's current provider and model are used. Review requests have no tools and are not added to the thread history. Restart the server after changing these settings.
+
+`max_turns` and `max_duration` in `config.ron` cap the model rounds and wall-clock seconds of one turn. Both default to unlimited (`None`); set `Some(12)` or `Some(1800)` to restore a cap. Changes apply to threads opened after the server reloads configuration.
 
 `compaction` in `config.ron` controls the server defaults. `automatic: false` leaves manual compaction available. `threshold_percent: Some(75)` overrides the automatic trigger (1 to 99). By default Cait reserves 20% of the window, or 20,000 tokens above 200,000. `tail_tokens` targets the amount kept verbatim, normally 15% of the window, capped at 25%. Short conversations can be summarized in full on request. `prune_tool_results` independently shortens older large tool outputs in model requests when history reaches 60% of the window. `prompt: Some("...")` replaces the checkpoint system prompt; `/compact` instructions are still appended separately.
 
@@ -186,9 +188,9 @@ The model sees the skill names and descriptions in the `skill` tool's descriptio
 
 | Server-managed coding tools | Auto-approval off (default) | Auto-approval on |
 | --- | --- | --- |
-| Read, write or edit workspace files | Allowed | Allowed |
+| Read, view, write or edit workspace files | Allowed | Allowed |
 | `bash` in the workspace sandbox | Allowed | Allowed |
-| Read, write or edit outside the workspace | Ask each time | Reviewer decides: allow, ask, or deny |
+| Read, view, write or edit outside the workspace | Ask each time | Reviewer decides: allow, ask, or deny |
 | `bash` with `unsandboxed: true`, or a host probe | Ask each time | Reviewer decides: allow, ask, or deny |
 
 Approval requests appear in a dialog over the chat. When the reviewer asks for confirmation, its reason is shown with the request. Review the path or command, using the arrow keys or mouse wheel to scroll long requests to the end. Click **Approve** or press Ctrl-Y to allow that call once. Click **Deny** or press Ctrl-N or Esc to refuse it. Unanswered requests expire after two minutes. The toggle applies to all threads in the session, survives restarts and does not approve pending requests. API clients can change it with `client.set_auto_approve(session.id, enabled)`.
@@ -197,7 +199,7 @@ The reviewer is told what the sandbox withholds: only the workspace and a privat
 
 **Enable only for trusted work.** Unsandboxed commands run as your OS user and can read secrets, delete files and send data over the network. File contents and command output can reach the model and saved history. Turning auto-approval off does not stop a command already running or undo changes. A reviewer denial or a failure to reach the reviewer does not bypass these boundaries.
 
-Server file tools accept absolute paths or paths relative to the workspace. External requests show the normalized absolute target. File tools reject symlinks and hard-linked files. There is one `bash` tool: it runs in the workspace sandbox by default and accepts optional `timeout` (1 to 600 seconds, default 120). Setting `unsandboxed: true` is a **request** to run outside the sandbox, not a permission: it still goes through approval (a person or the reviewer) and can be denied. Sandboxed calls never fall back to unsandboxed execution. The unsandboxed runner pins the workspace root, inherits the server environment and limits each output stream to 40,000 bytes. Configuring `read_only_workspace` keeps that tree read-only and disables external file tools and unsandboxed `bash` requests across the server.
+Server file tools accept absolute paths or paths relative to the workspace. External requests show the normalized absolute target. File tools reject symlinks and hard-linked files. `view_image` reads only png, jpeg, gif or webp images, rejects files over 50 MiB or 50 megapixels, and returns images over 3 MiB or 1568 pixels on long edge after downscaling. There is one `bash` tool: it runs in the workspace sandbox by default and accepts optional `timeout` (1 to 600 seconds, default 120). Setting `unsandboxed: true` is a **request** to run outside the sandbox, not a permission: it still goes through approval (a person or the reviewer) and can be denied. Sandboxed calls never fall back to unsandboxed execution. The unsandboxed runner pins the workspace root, inherits the server environment and limits each output stream to 40,000 bytes. Configuring `read_only_workspace` keeps that tree read-only and disables external file tools and unsandboxed `bash` requests across the server.
 
 ## Verification
 

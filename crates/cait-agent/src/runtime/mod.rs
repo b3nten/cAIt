@@ -22,14 +22,14 @@ use std::{sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnLimits {
-    pub max_rounds: u32,
-    pub max_duration: Duration,
+    pub max_rounds: Option<u32>,
+    pub max_duration: Option<Duration>,
 }
 impl Default for TurnLimits {
     fn default() -> Self {
         Self {
-            max_rounds: 1024,
-            max_duration: Duration::from_secs(600),
+            max_rounds: Some(1024),
+            max_duration: Some(Duration::from_secs(600)),
         }
     }
 }
@@ -187,7 +187,10 @@ impl Agent {
             History::from_messages(messages.iter().map(|message| message.as_ref().clone()));
         agent.checkpoint = None;
         let mut driver = driver::Driver::direct(agent);
-        let deadline = tokio::time::Instant::now() + self.limits.max_duration;
+        let deadline = self
+            .limits
+            .max_duration
+            .map(|duration| tokio::time::Instant::now() + duration);
         driver.step(deadline).await.map_err(Into::into)
     }
     pub async fn run(&self, prompt: impl Into<String>) -> Result<Run, AgentError> {

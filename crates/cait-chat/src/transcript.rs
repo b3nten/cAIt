@@ -337,7 +337,7 @@ fn argument_preview(name: &str, arguments: &serde_json::Value) -> Option<String>
             .and_then(one_line)
     };
     match name {
-        "read" | "write" | "edit" => field(&["path", "file_path"]),
+        "read" | "write" | "edit" | "view_image" => field(&["path", "file_path"]),
         "bash" => field(&["command"]),
         _ => field(&[
             "path",

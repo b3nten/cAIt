@@ -128,7 +128,14 @@ pub(super) fn message_tokens(message: &Message) -> usize {
             Part::Text { text } | Part::Reasoning { text } => tokens(text),
             Part::Image(_) => 1_600,
             Part::ToolCall(call) => 16 + tokens(&call.name) + tokens(&call.arguments.to_string()),
-            Part::ToolResult(result) => 16 + tokens(result.text()),
+            Part::ToolResult(result) => {
+                16 + tokens(result.text())
+                    + if result.output.image.is_some() {
+                        1_600
+                    } else {
+                        0
+                    }
+            }
             Part::Signature { .. } => 0,
         };
     }

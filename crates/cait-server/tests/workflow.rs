@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use cait_client::{
     Client, Command, EventKind, IdleReason, ServerEvent, Session, SessionOptions, TurnOutcome,
 };
-use cait_core::{Reasoning, Script, ScriptedModel, ToolCall};
+use cait_core::{Part, Reasoning, Script, ScriptedModel, ToolCall};
 use cait_server::{Config, Server};
 use serde_json::json;
 use tokio::{task::JoinHandle, time::timeout};
@@ -307,6 +307,72 @@ async fn workspace_access_is_direct_and_external_access_is_reviewed_unless_enabl
     stop(service).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn view_image_sends_pixels_and_asks_for_paths_outside_the_workspace() {
+    const TINY_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 80,
+        15, 0, 4, 133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let config = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().canonicalize().unwrap();
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let inside = project.join("pic.png");
+    let outside = base.join("outside.png");
+    std::fs::write(&inside, TINY_PNG).unwrap();
+    std::fs::write(&outside, TINY_PNG).unwrap();
+    let call = |path: &Path| {
+        Script::calls(vec![ToolCall::new(
+            "image",
+            "view_image",
+            json!({"path": path}),
+        )])
+    };
+    let scripts = vec![
+        call(&inside),
+        Script::says("done"),
+        call(&outside),
+        Script::says("done"),
+        call(&outside),
+        Script::says("done"),
+    ];
+    let (client, service) = serve(config.path(), scripts).await;
+    let workspace = client.create_workspace(&project).await.unwrap();
+    let session = client.create_session(workspace.id, "Images").await.unwrap();
+    let mut thread = client
+        .create_thread(session.id, SessionOptions::new("test", "example"))
+        .await
+        .unwrap();
+    thread.say("inside").await.unwrap();
+    let caption = finish(&mut thread, None).await;
+    assert!(
+        caption.contains("pic.png") && caption.contains("1x1"),
+        "{caption}"
+    );
+    let watched = client.attach(thread.id()).await.unwrap();
+    assert!(
+        watched.snapshot().messages().iter().any(|message| {
+            message.parts.iter().any(|part| {
+                matches!(part, Part::Image(image) if image.data == TINY_PNG && image.media_type == "image/png")
+            })
+        }),
+        "the committed tool answer should carry the image pixels"
+    );
+    drop(watched);
+    thread.say("outside denied").await.unwrap();
+    finish(&mut thread, Some(("view_image", false))).await;
+    thread.say("outside allowed").await.unwrap();
+    let caption = finish(&mut thread, Some(("view_image", true))).await;
+    assert!(
+        caption.contains("outside.png") && caption.contains("1x1"),
+        "{caption}"
+    );
+    stop(service).await;
+}
+
 #[tokio::test]
 async fn pending_messages_are_snapshotted_and_can_be_dropped() {
     let dir = tempfile::tempdir().unwrap();
@@ -416,5 +482,46 @@ async fn an_interrupted_turn_can_be_retried_after_restart() {
     .await
     .unwrap();
     assert_eq!(commits, ["done"]);
+    stop(service).await;
+}
+
+#[tokio::test]
+async fn configured_turn_duration_is_applied_to_server_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![Script::says("done")]));
+    Config {
+        title_model: cait_server::config::TitleModel::Disabled,
+        max_duration: Some(0),
+        ..Config::default()
+    }
+    .save(&dir.path().join(Config::FILE_NAME))
+    .unwrap();
+    let listener = Server::load_or_init_in(dir.path())
+        .unwrap()
+        .with_resolver(move |_, _| Ok(model.clone()))
+        .bind()
+        .await
+        .unwrap();
+    let client = Client::new(listener.endpoint().clone());
+    let service = tokio::spawn(async move { listener.serve().await.unwrap() });
+    let mut thread = client
+        .create(SessionOptions::new("scripted", "scripted"))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(8), async {
+        thread.say("go").await.unwrap();
+        loop {
+            match thread.next().await.unwrap().kind {
+                EventKind::Failed { error } => {
+                    assert!(error.contains("timed out"), "{error}");
+                    break;
+                }
+                EventKind::Idle { .. } => panic!("turn did not time out"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
     stop(service).await;
 }

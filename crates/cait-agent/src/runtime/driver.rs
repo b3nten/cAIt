@@ -342,7 +342,11 @@ impl Driver {
                         (result.map(drop), IdleReason::TurnComplete)
                     }
                     Work::Compact(instructions) => {
-                        let deadline = Instant::now() + self.agent.limits.max_duration;
+                        let deadline = self
+                            .agent
+                            .limits
+                            .max_duration
+                            .map(|duration| Instant::now() + duration);
                         let result = self.compact(deadline, Some(&instructions)).await;
                         self.flush_changes();
                         (result.map(drop), IdleReason::AwaitingInput)
@@ -402,19 +406,26 @@ impl Driver {
     // In particular, receiving a Say must not restart a provider or tool.
     async fn wait<T>(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         phase: Phase,
         work: impl Future<Output = T>,
     ) -> Result<T, Stop> {
         tokio::pin!(work);
+        let timeout = async {
+            match deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => pending().await,
+            }
+        };
+        tokio::pin!(timeout);
         loop {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(Stop::Error(AgentError::Timeout));
             }
             tokio::select! {
                 biased;
                 _ = self.agent.cancel.cancelled() => return Err(Stop::Cancel(CancelScope::All)),
-                _ = sleep_until(deadline) => return Err(Stop::Error(AgentError::Timeout)),
+                _ = &mut timeout => return Err(Stop::Error(AgentError::Timeout)),
                 input = receive(&mut self.mail) => match input {
                     Input::Child(news) => self.child(*news, true),
                     Input::Command(cmd) => match cmd {
@@ -454,7 +465,9 @@ impl Driver {
 
     async fn run_turn(&mut self, text: Option<String>) -> Result<Run, Stop> {
         let limits = self.agent.limits;
-        let deadline = Instant::now() + limits.max_duration;
+        let deadline = limits
+            .max_duration
+            .map(|duration| Instant::now() + duration);
         if let Some(checkpoint) = &self.agent.checkpoint {
             checkpoint
                 .validate(&self.agent.history)
@@ -467,7 +480,7 @@ impl Driver {
         }
         let mut rounds = 0u32;
         loop {
-            let mode = if rounds >= limits.max_rounds {
+            let mode = if limits.max_rounds.is_some_and(|max| rounds >= max) {
                 RoundMode::Finish
             } else {
                 RoundMode::Normal
@@ -522,7 +535,7 @@ impl Driver {
 
     async fn compact(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         instructions: Option<&str>,
     ) -> Result<CompletionRequest, Stop> {
         let previous = self.agent.checkpoint.clone();
@@ -579,7 +592,7 @@ impl Driver {
 
     async fn compact_work(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         model: Arc<dyn Model>,
         history: Vec<Arc<Message>>,
         previous: Option<Checkpoint>,
@@ -619,7 +632,7 @@ impl Driver {
         Ok((request, outcome))
     }
 
-    pub async fn step(&mut self, deadline: Instant) -> Result<Step, Stop> {
+    pub async fn step(&mut self, deadline: Option<Instant>) -> Result<Step, Stop> {
         cait_core::check(&self.agent.history).map_err(|error| Stop::Error(error.into()))?;
         let request = CompletionRequest {
             messages: self.agent.history.clone(),
@@ -631,7 +644,7 @@ impl Driver {
 
     async fn round(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         turn_start: usize,
         mode: RoundMode,
         opening: bool,
@@ -710,7 +723,7 @@ impl Driver {
 
     async fn execute(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         request: CompletionRequest,
         mode: RoundMode,
     ) -> Result<Step, Stop> {

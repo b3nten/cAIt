@@ -45,6 +45,10 @@ pub struct Config {
     /// directory and its `bin` subdirectory (when present) are added to PATH.
     pub sandbox_paths: Vec<PathBuf>,
     pub host_commands: BTreeMap<String, Vec<String>>,
+    /// Maximum model rounds in one turn. `None` means no limit.
+    pub max_turns: Option<u32>,
+    /// Maximum wall-clock seconds one turn may take. `None` means no limit.
+    pub max_duration: Option<u64>,
 }
 
 impl Default for Config {
@@ -58,6 +62,8 @@ impl Default for Config {
             coding_workspace: None,
             sandbox_paths: Vec::new(),
             host_commands: BTreeMap::new(),
+            max_turns: None,
+            max_duration: None,
         }
     }
 }
@@ -178,6 +184,16 @@ mod tests {
             vec![PathBuf::from("/opt/local/toolchain")]
         );
         assert!(Config::default().sandbox_paths.is_empty());
+    }
+
+    #[test]
+    fn turn_limits_default_to_unlimited_and_can_be_set() {
+        let config = Config::default();
+        assert_eq!(config.max_turns, None);
+        assert_eq!(config.max_duration, None);
+        let config = Config::parse("(max_turns: Some(12), max_duration: Some(30))").unwrap();
+        assert_eq!(config.max_turns, Some(12));
+        assert_eq!(config.max_duration, Some(30));
     }
 
     #[test]

@@ -82,13 +82,13 @@ async fn reject_broken_history_before_requesting_a_completion() {
 
 #[tokio::test]
 async fn round_budget_allows_one_tool_free_final_answer() {
-    assert_eq!(TurnLimits::default().max_rounds, 1024);
+    assert_eq!(TurnLimits::default().max_rounds, Some(1024));
     let model = Arc::new(ScriptedModel::new(vec![
         Script::calls(vec![call("1", "echo")]),
         Script::says("finished"),
     ]));
     let mut agent = agent(&model);
-    agent.limits.max_rounds = 1;
+    agent.limits.max_rounds = Some(1);
     let run = agent.run("go").await.unwrap();
     assert_eq!(run.rounds, 2);
     assert_eq!(run.text(), "finished");
@@ -113,7 +113,7 @@ async fn final_round_cannot_execute_tools_or_restrict_the_next_turn() {
         Script::says("next answer"),
     ]));
     let mut agent = agent(&model);
-    agent.limits.max_rounds = 1;
+    agent.limits.max_rounds = Some(1);
     let mut thread = agent.spawn();
     thread.say("go");
     thread.say("again");
@@ -349,7 +349,7 @@ async fn timeout_during_tool_dispatch_closes_the_round_before_failing() {
         call("2", "echo"),
     ])]));
     let mut agent = agent(&model);
-    agent.limits.max_duration = Duration::from_millis(100);
+    agent.limits.max_duration = Some(Duration::from_millis(100));
     let mut thread = agent.spawn();
     thread.say("go");
     let mut messages = Vec::new();

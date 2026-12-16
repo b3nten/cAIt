@@ -164,7 +164,7 @@ pub(crate) mod testing {
     pub struct Fixture<T> {
         _dir: tempfile::TempDir,
         workspace: Workspace,
-        tool: T,
+        pub tool: T,
         pub ctx: ToolContext,
     }
 

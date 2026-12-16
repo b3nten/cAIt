@@ -8,7 +8,9 @@ use crate::{
     title,
     workspace::WorkspaceTools,
 };
-use cait_agent::{Agent, Event, EventKind, HistoryItem, IdleReason, ThreadHandle, ThreadId};
+use cait_agent::{
+    Agent, Event, EventKind, HistoryItem, IdleReason, ThreadHandle, ThreadId, TurnLimits,
+};
 use cait_core::{Model, ModelSource, Role, repair};
 use cait_protocol::{
     Approval, ClientCommand, CompactionId, CompactionOutcome, CompactionRecord, ServerEvent,
@@ -403,8 +405,13 @@ impl Sessions {
             "{}/{}",
             spec.provider, spec.name
         )));
+        let config = self.server.config();
         let mut builder = Agent::builder(model)
-            .compaction(self.server.config().compaction.clone())
+            .limits(TurnLimits {
+                max_rounds: config.max_turns,
+                max_duration: config.max_duration.map(Duration::from_secs),
+            })
+            .compaction(config.compaction.clone())
             .models(Arc::new(Models {
                 provider: Mutex::new(options.provider.clone()),
                 identity,

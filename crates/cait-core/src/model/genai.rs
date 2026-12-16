@@ -18,8 +18,8 @@ use ::genai::Client;
 use ::genai::adapter::AdapterKind;
 use ::genai::chat::ToolChoice as GenaiToolChoice;
 use ::genai::chat::{
-    ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, Tool,
-    ToolName, ToolResponse,
+    ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatStreamEvent, ContentPart, MessageContent,
+    Tool, ToolName, ToolResponse,
 };
 use ::genai::resolver::{AuthData, Endpoint, ProviderConfig};
 use async_trait::async_trait;
@@ -166,7 +166,7 @@ impl GenaiModel {
         let messages: Vec<ChatMessage> = request
             .messages
             .iter()
-            .map(|m| to_chat_message(m))
+            .flat_map(|message| to_chat_messages(message))
             .collect();
         let mut chat = ChatRequest::new(messages);
         if let Some(system) = &request.system {
@@ -300,6 +300,50 @@ fn to_stream_item(event: ChatStreamEvent, started: &mut HashSet<String>) -> Opti
 fn to_chat_message(message: &Message) -> ChatMessage {
     let parts: Vec<ContentPart> = message.parts.iter().filter_map(to_content_part).collect();
     ChatMessage::new(to_role(message.role), MessageContent::from_parts(parts))
+}
+
+/// A tool message with pixels becomes a tool message followed by a user
+/// message: the provider library only accepts binary content on the user side,
+/// and Anthropic wants every tool_result before the image that came with it.
+fn part_image(part: &Part) -> Option<&Image> {
+    match part {
+        Part::Image(image) => Some(image),
+        Part::ToolResult(result) => result.output.image.as_ref(),
+        _ => None,
+    }
+}
+
+fn to_chat_messages(message: &Message) -> Vec<ChatMessage> {
+    if message.role != Role::Tool || !message.parts.iter().any(|part| part_image(part).is_some()) {
+        return vec![to_chat_message(message)];
+    }
+    let mut tool_parts = Vec::new();
+    let mut image_parts = Vec::new();
+    for part in &message.parts {
+        if let Some(image) = part_image(part) {
+            image_parts.push(ContentPart::Binary(to_binary(image)));
+            if matches!(part, Part::Image(_)) {
+                continue;
+            }
+        }
+        if let Some(part) = to_content_part(part) {
+            tool_parts.push(part);
+        }
+    }
+    let mut messages = Vec::new();
+    if !tool_parts.is_empty() {
+        messages.push(ChatMessage::new(
+            ChatRole::Tool,
+            MessageContent::from_parts(tool_parts),
+        ));
+    }
+    if !image_parts.is_empty() {
+        messages.push(ChatMessage::new(
+            ChatRole::User,
+            MessageContent::from_parts(image_parts),
+        ));
+    }
+    messages
 }
 
 fn to_role(role: Role) -> ::genai::chat::ChatRole {
@@ -495,6 +539,36 @@ mod tests {
             }
             other => panic!("unexpected part {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_tool_image_follows_the_tool_result_as_user_content() {
+        let mut output = crate::ToolOutput::text("[image: pic.png 1KB 4x2]");
+        output.image = Some(Image {
+            media_type: "image/png".into(),
+            data: vec![0, 1, 254, 255],
+        });
+        let message = Message::answers(vec![ToolResult::ok("c1", "view_image", output)]);
+        let chat = to_chat_messages(&message);
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[0].role, ChatRole::Tool);
+        let tool_parts = chat[0].content.parts();
+        assert_eq!(tool_parts.len(), 1);
+        assert!(matches!(
+            &tool_parts[0],
+            ContentPart::ToolResponse(response) if response.call_id == "c1"
+        ));
+        assert_eq!(chat[1].role, ChatRole::User);
+        let image_parts = chat[1].content.parts();
+        assert_eq!(image_parts.len(), 1);
+        let ContentPart::Binary(binary) = &image_parts[0] else {
+            panic!("expected image content, got {:?}", image_parts[0]);
+        };
+        assert_eq!(binary.content_type, "image/png");
+        assert!(matches!(
+            &binary.source,
+            ::genai::chat::BinarySource::Base64(data) if &**data == "AAH+/w=="
+        ));
     }
 
     #[test]

@@ -96,6 +96,18 @@ impl Workspace {
         ))
     }
 
+    pub fn read_bytes(&self, _: &str) -> Result<Vec<u8>, ToolError> {
+        Err(ToolError::Denied(
+            "restricted workspaces are unsupported".into(),
+        ))
+    }
+
+    pub(crate) fn read_bytes_limited(&self, _: &str, _: u64) -> Result<Vec<u8>, ToolError> {
+        Err(ToolError::Denied(
+            "restricted workspaces are unsupported".into(),
+        ))
+    }
+
     pub(crate) fn write_file(&self, _: &str, _: &str) -> Result<PathBuf, ToolError> {
         Err(ToolError::Denied(
             "restricted workspaces are unsupported".into(),
@@ -258,6 +270,20 @@ mod unix {
         }
 
         pub fn read(&self, path: &str) -> Result<String, ToolError> {
+            let bytes = self.read_bytes_limited(path, READ_LIMIT)?;
+            String::from_utf8(bytes)
+                .map_err(|_| ToolError::failed(format!("{path}: not valid UTF-8")))
+        }
+
+        pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>, ToolError> {
+            self.read_bytes_limited(path, READ_LIMIT)
+        }
+
+        pub(crate) fn read_bytes_limited(
+            &self,
+            path: &str,
+            limit: u64,
+        ) -> Result<Vec<u8>, ToolError> {
             let (parent, name, _) = self.resolve(path, false)?;
             if self.scope == Scope::External && file_mode(path, &parent, &name)?.is_none() {
                 return Err(failure(path, io::ErrorKind::NotFound.into()));
@@ -270,19 +296,20 @@ mod unix {
             .map_err(|e| failure(path, e))?;
             let meta = file.metadata().map_err(|e| failure(path, e))?;
             check_file(path, meta.mode() as libc::mode_t, meta.nlink() == 1)?;
-            let too_large = || ToolError::failed(format!("{path}: exceeds the 64 MiB read limit"));
-            if meta.len() > READ_LIMIT {
+            let mio = limit.div_ceil(1024 * 1024);
+            let too_large =
+                || ToolError::failed(format!("{path}: exceeds the {mio} MiB read limit"));
+            if meta.len() > limit {
                 return Err(too_large());
             }
             let mut bytes = Vec::new();
-            file.take(READ_LIMIT + 1)
+            file.take(limit.saturating_add(1))
                 .read_to_end(&mut bytes)
                 .map_err(|e| failure(path, e))?;
-            if bytes.len() as u64 > READ_LIMIT {
+            if bytes.len() as u64 > limit {
                 return Err(too_large());
             }
-            String::from_utf8(bytes)
-                .map_err(|_| ToolError::failed(format!("{path}: not valid UTF-8")))
+            Ok(bytes)
         }
 
         pub(crate) fn write_file(&self, path: &str, contents: &str) -> Result<PathBuf, ToolError> {

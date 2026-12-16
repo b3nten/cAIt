@@ -143,10 +143,31 @@ pub struct Truncation {
 }
 
 /// An image, as bytes the caller can encode for a provider.
+///
+/// The bytes are carried as base64 on the wire so a snapshot stays compact
+/// enough for the server's frame limit instead of turning into a JSON array
+/// of numbers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub media_type: String,
+    #[serde(with = "base64_bytes")]
     pub data: Vec<u8>,
+}
+
+mod base64_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// The answer to one tool call. Every call that reaches execution gets one, so
@@ -267,6 +288,17 @@ impl IntoFailure for &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_bytes_round_trip_as_base64_on_the_wire() {
+        let image = Image {
+            media_type: "image/png".into(),
+            data: vec![0, 1, 254, 255],
+        };
+        let value = serde_json::to_value(&image).unwrap();
+        assert_eq!(value["data"], "AAH+/w==");
+        assert_eq!(serde_json::from_value::<Image>(value).unwrap(), image);
+    }
 
     #[test]
     fn a_refused_call_says_who_refused_it() {

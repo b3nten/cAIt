@@ -597,6 +597,11 @@ impl App {
                 path,
                 "Path",
             ),
+            "view_image" => (
+                "Viewing an image outside the workspace can expose its contents to the model.",
+                path,
+                "Path",
+            ),
             "bash" | "shell"
                 if args.get("unsandboxed").and_then(|value| value.as_bool()) == Some(true) =>
             {

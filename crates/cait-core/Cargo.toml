@@ -5,7 +5,7 @@ edition.workspace = true
 
 [features]
 default = ["genai"]
-genai = ["dep:genai", "dep:base64"]
+genai = ["dep:genai"]
 testing = []
 
 [[test]]
@@ -14,7 +14,7 @@ required-features = ["genai"]
 
 [dependencies]
 async-trait.workspace = true
-base64 = { version = "0.23", optional = true }
+base64 = "0.23"
 futures-core.workspace = true
 futures-util.workspace = true
 genai = { workspace = true, optional = true }
