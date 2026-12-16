@@ -1,0 +1,15 @@
+[package]
+name = "cait-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hmac = "0.13"
+sha2 = "0.11"
+cait-core.workspace = true
+cait-auth = { path = "../cait-auth", default-features = false }
+serde.workspace = true
+cait-agent.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

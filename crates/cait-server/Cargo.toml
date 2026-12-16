@@ -1,0 +1,33 @@
+[package]
+name = "cait-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-stream = "0.3"
+async-trait.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+cait-auth.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+reqwest = "0.13"
+rusqlite = { version = "0.37", features = ["bundled"] }
+cait-tools.workspace = true
+cait-core.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+ron.workspace = true
+thiserror.workspace = true
+cait-agent.workspace = true
+cait-protocol.workspace = true
+futures-util.workspace = true
+tempfile.workspace = true
+getrandom = "0.4"
+
+[dev-dependencies]
+cait-core = { workspace = true, features = ["testing"] }
+cait-client.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

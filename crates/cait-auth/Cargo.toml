@@ -1,0 +1,21 @@
+[package]
+name = "cait-auth"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["keychain", "oauth"]
+keychain = ["dep:keyring"]
+oauth = ["dep:axum", "dep:base64", "dep:getrandom", "dep:reqwest", "dep:serde_json", "dep:sha2", "dep:tokio", "dep:webbrowser"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"], optional = true }
+base64 = { version = "0.23", optional = true }
+getrandom = { version = "0.4", optional = true }
+keyring = { version = "4.2", default-features = false, features = ["v1"], optional = true }
+reqwest = { version = "0.13", features = ["form"], optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+sha2 = { version = "0.11", optional = true }
+tokio = { workspace = true, optional = true }
+webbrowser = { version = "1", optional = true }

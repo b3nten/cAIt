@@ -1,0 +1,489 @@
+pub mod http;
+
+pub use cait_agent::{
+    CancelScope, Checkpoint, Command, CompactionId, CompactionOutcome, CompactionRecord,
+    ConfiguredEntry, Event, EventKind, History, HistoryItem, IdleReason, PendingKind,
+    PendingMessage, QueueId, SettingsChange, ThreadId, TurnId, TurnOutcome,
+};
+pub use cait_auth::OAuthConfig;
+use cait_core::{Message, Reasoning, ToolCall};
+use serde::{Deserialize, Serialize};
+use std::{fmt, path::PathBuf};
+
+pub const VERSION: u32 = 8;
+pub const ENDPOINT_FILE: &str = "server.json";
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub port: u16,
+    pub token: String,
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    let var = |key| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    var("XDG_CONFIG_HOME")
+        .or_else(|| if cfg!(windows) { var("APPDATA") } else { None })
+        .or_else(|| var("HOME").map(|path| path.join(".config")))
+        .map(|path| path.join("cait"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceInfo {
+    pub id: u64,
+    pub name: String,
+    pub directory: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: u64,
+    pub workspace_id: u64,
+    pub main_thread_id: Option<ThreadId>,
+    pub title: String,
+    pub auto_approve: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadInfo {
+    pub id: ThreadId,
+    pub session_id: u64,
+    pub title: String,
+    pub parent_thread_id: Option<ThreadId>,
+    pub fork_point: usize,
+    pub options: SessionOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    pub system: Option<String>,
+    pub reasoning: Option<Reasoning>,
+}
+
+impl SessionOptions {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            context_window: None,
+            system: None,
+            reasoning: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StatusId(pub u64);
+
+impl StatusId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for StatusId {
+    fn from(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+impl fmt::Display for StatusId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Server-owned history records that `cait-agent` does not need to know
+/// about. They ride alongside agent items through the same ordered history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum ServerExtension {
+    Status(StatusRecord),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum StatusRecord {
+    Requested { id: StatusId },
+    Received { id: StatusId, report: StatusReport },
+    Failed { id: StatusId, error: String },
+}
+
+pub type ServerItem = HistoryItem<ServerExtension>;
+pub type ServerHistory = History<ServerExtension>;
+
+pub fn next_status_id(history: &ServerHistory) -> StatusId {
+    let next = history
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            HistoryItem::Custom(ServerExtension::Status(StatusRecord::Requested { id }))
+            | HistoryItem::Custom(ServerExtension::Status(StatusRecord::Received { id, .. }))
+            | HistoryItem::Custom(ServerExtension::Status(StatusRecord::Failed { id, .. })) => {
+                Some(id.get())
+            }
+            _ => None,
+        })
+        .max()
+        .map_or(0, |id| id.saturating_add(1));
+    StatusId(next)
+}
+
+/// Durable lifecycle state for the latest turn, kept outside the transcript.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStatus {
+    #[serde(default)]
+    pub active: Option<TurnId>,
+    #[serde(default)]
+    pub last_outcome: Option<TurnOutcome>,
+}
+
+impl TurnStatus {
+    pub fn retryable(&self) -> bool {
+        self.active.is_none()
+            && matches!(
+                self.last_outcome,
+                Some(TurnOutcome::Cancelled | TurnOutcome::Failed | TurnOutcome::Interrupted)
+            )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionSnapshot {
+    pub id: ThreadId,
+    pub options: SessionOptions,
+    #[serde(default)]
+    pub history: ServerHistory,
+    #[serde(default)]
+    pub turn: TurnStatus,
+    /// Accepted input that has not reached the history yet. This is live state:
+    /// it is not persisted and is empty after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingMessage>,
+}
+
+impl SessionSnapshot {
+    pub fn messages(&self) -> Vec<Message> {
+        self.history.messages()
+    }
+
+    pub fn checkpoint(&self) -> Option<Checkpoint> {
+        self.history.latest_checkpoint()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusReport {
+    pub summary: String,
+    pub completed: Vec<String>,
+    pub in_progress: Vec<String>,
+    pub blockers: Vec<String>,
+    pub next_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub models: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRegistration {
+    pub id: String,
+    pub api_key: Option<String>,
+    pub oauth: Option<OAuthConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Approval {
+    pub id: u64,
+    pub call: ToolCall,
+    /// Why automatic review asked for a person, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Transient progress from the automatic reviewer. The model never sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum ReviewEvent {
+    Started {
+        call_id: String,
+        tool: String,
+        gate_reason: String,
+    },
+    Finished {
+        call_id: String,
+        tool: String,
+        decision: ReviewDecision,
+        reason: String,
+    },
+    Failed {
+        call_id: String,
+        tool: String,
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ServerEvent {
+    Agent(Event),
+    Item(ServerItem),
+    Approval(Approval),
+    Review(ReviewEvent),
+    Settled(u64),
+    SessionUpdated(SessionInfo),
+    ThreadUpdated(ThreadInfo),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ClientCommand {
+    Agent(Command),
+    Decide { id: u64, allow: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authentication_binds_both_challenges_and_roles() {
+        let endpoint = Endpoint {
+            port: 1,
+            token: "a".repeat(64),
+        };
+        let first = "1".repeat(64);
+        let second = "2".repeat(64);
+        let handshake = http::Handshake::new(&endpoint, &first, &second).unwrap();
+        let reversed = http::Handshake::new(&endpoint, &second, &first).unwrap();
+        assert_ne!(handshake.client, reversed.client);
+        assert_ne!(handshake.server, reversed.server);
+        assert_ne!(
+            handshake.client.trim_start_matches("Bearer "),
+            handshake.server
+        );
+        assert!(http::Handshake::new(&endpoint, "", &second).is_none());
+    }
+
+    #[test]
+    fn snapshots_without_histories_still_decode() {
+        let options = SessionOptions::new("scripted", "model");
+        let snapshot: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "id": 1, "options": options
+        }))
+        .unwrap();
+        assert_eq!(snapshot.checkpoint(), None);
+        assert!(snapshot.history.is_empty());
+        assert_eq!(snapshot.turn, TurnStatus::default());
+        let start: http::Snapshot = serde_json::from_value(serde_json::json!({
+            "type": "start", "id": 1, "options": options, "count": 0
+        }))
+        .unwrap();
+        assert!(matches!(
+            start,
+            http::Snapshot::Start {
+                turn: TurnStatus {
+                    active: None,
+                    last_outcome: None,
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn history_items_round_trip_in_order() {
+        let compaction = CompactionId(1);
+        let status = StatusId(2);
+        let items = vec![
+            ServerItem::Message(Message::user("hi")),
+            ServerItem::Configured(ConfiguredEntry {
+                provider: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                context_window: Some(64_000),
+                reasoning: Some(Reasoning::Budget(1024)),
+            }),
+            ServerItem::Compaction(CompactionRecord::Started {
+                id: compaction,
+                automatic: false,
+                instructions: Some("Keep dates".into()),
+            }),
+            ServerItem::Compaction(CompactionRecord::Ended {
+                id: compaction,
+                outcome: CompactionOutcome::Completed {
+                    summary: "Done".into(),
+                    covered_messages: 3,
+                    estimated_tokens: 900,
+                },
+            }),
+            ServerItem::Custom(ServerExtension::Status(StatusRecord::Requested {
+                id: status,
+            })),
+            ServerItem::Custom(ServerExtension::Status(StatusRecord::Received {
+                id: status,
+                report: StatusReport {
+                    summary: "Done".into(),
+                    completed: vec!["Built".into()],
+                    in_progress: vec![],
+                    blockers: vec![],
+                    next_steps: vec![],
+                },
+            })),
+        ];
+        let snapshot = SessionSnapshot {
+            id: ThreadId::FIRST,
+            options: SessionOptions::new("scripted", "model"),
+            history: History::from_items(items.clone()),
+            turn: TurnStatus {
+                active: None,
+                last_outcome: Some(TurnOutcome::Cancelled),
+            },
+            pending: vec![],
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["history"]["items"][0]["kind"], "message");
+        assert_eq!(json["history"]["items"][1]["kind"], "configured");
+        assert_eq!(json["history"]["items"][2]["kind"], "compaction");
+        let decoded: SessionSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.history.items, items);
+        assert_eq!(
+            decoded.checkpoint(),
+            Some(Checkpoint {
+                summary: "Done".into(),
+                covered_messages: 3,
+            })
+        );
+        assert_eq!(decoded.messages(), vec![Message::user("hi")]);
+        assert_eq!(decoded.turn.last_outcome, Some(TurnOutcome::Cancelled));
+        assert!(decoded.turn.retryable());
+        assert!(
+            !TurnStatus {
+                active: Some(TurnId(1)),
+                last_outcome: Some(TurnOutcome::Cancelled),
+            }
+            .retryable()
+        );
+        assert!(
+            TurnStatus {
+                active: None,
+                last_outcome: Some(TurnOutcome::Interrupted),
+            }
+            .retryable()
+        );
+    }
+
+    #[test]
+    fn turn_status_and_pending_messages_round_trip() {
+        let pending = PendingMessage {
+            id: QueueId(4),
+            kind: PendingKind::Interject,
+            text: "change course".into(),
+        };
+        let turn = TurnStatus {
+            active: Some(TurnId(7)),
+            last_outcome: Some(TurnOutcome::Cancelled),
+        };
+        let json = serde_json::to_value((&turn, &pending)).unwrap();
+        assert_eq!(
+            json[0],
+            serde_json::json!({"active": 7, "last_outcome": "cancelled"})
+        );
+        assert_eq!(json[1]["kind"], "interject");
+        let decoded: (TurnStatus, PendingMessage) = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.0, turn);
+        assert_eq!(decoded.1, pending);
+    }
+
+    #[test]
+    fn session_updates_require_an_explicit_boolean() {
+        for enabled in [true, false] {
+            let update = http::UpdateSession {
+                auto_approve: enabled,
+            };
+            let json = serde_json::to_value(update).unwrap();
+            assert_eq!(json, serde_json::json!({"auto_approve": enabled}));
+            let decoded: http::UpdateSession = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded.auto_approve, enabled);
+        }
+        for invalid in [
+            r#"{}"#,
+            r#"{"mode":"auto-approve"}"#,
+            r#"{"mode":"readonly","auto_approve":true}"#,
+            r#"{"auto_approve":"true"}"#,
+            r#"{"auto_approve":1}"#,
+        ] {
+            assert!(serde_json::from_str::<http::UpdateSession>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn review_messages_round_trip_with_reasons() {
+        let event = ServerEvent::Review(ReviewEvent::Finished {
+            call_id: "c1".into(),
+            tool: "write".into(),
+            decision: ReviewDecision::Ask,
+            reason: "outside the workspace".into(),
+        });
+        let bytes = serde_json::to_vec(&event).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ServerEvent>(&bytes).unwrap(),
+            event
+        );
+        let approval = Approval {
+            id: 3,
+            call: ToolCall::new("c1", "write", serde_json::json!({})),
+            reason: Some("outside the workspace".into()),
+        };
+        let bytes = serde_json::to_vec(&ServerEvent::Approval(approval)).unwrap();
+        match serde_json::from_slice::<ServerEvent>(&bytes).unwrap() {
+            ServerEvent::Approval(approval) => {
+                assert_eq!(approval.reason.as_deref(), Some("outside the workspace"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn approval_messages_round_trip_without_changing_arguments() {
+        let call = ToolCall::new("request", "read", serde_json::json!({"path": "notes"}));
+        let event = ServerEvent::Approval(Approval {
+            id: 12,
+            call,
+            reason: None,
+        });
+        let bytes = serde_json::to_vec(&event).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ServerEvent>(&bytes).unwrap(),
+            event
+        );
+        let decision = ClientCommand::Decide {
+            id: 12,
+            allow: false,
+        };
+        let bytes = serde_json::to_vec(&decision).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ClientCommand>(&bytes).unwrap(),
+            decision
+        );
+    }
+}

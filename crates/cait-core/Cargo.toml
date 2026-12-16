@@ -1,0 +1,24 @@
+[package]
+name = "cait-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["genai"]
+genai = ["dep:genai", "dep:base64"]
+testing = []
+
+[[test]]
+name = "live"
+required-features = ["genai"]
+
+[dependencies]
+async-trait.workspace = true
+base64 = { version = "0.23", optional = true }
+futures-core.workspace = true
+futures-util.workspace = true
+genai = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
