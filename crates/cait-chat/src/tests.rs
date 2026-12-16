@@ -357,6 +357,8 @@ async fn delete_confirms_the_filtered_target_and_recovers_active_or_empty_sessio
     type_text(&mut app, "y").await;
     let screen = render(&mut app, 64, 12);
     assert!(screen.contains("Delete thread?") && screen.contains("First"));
+    assert!(screen.contains("Deletes this thread. This cannot be undone."));
+    assert!(screen.contains("[Delete Y]  [Cancel N / Esc]"));
     app.handle(key(KeyCode::Esc)).await.unwrap();
     assert_eq!(client.threads(id).await.unwrap().len(), 2);
     app.handle(ctrl('d')).await.unwrap();
