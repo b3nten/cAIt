@@ -46,6 +46,7 @@ pub struct App {
     pub selected: usize,
     pub deleting: Option<Deletion>,
     pub deletion_shown: bool,
+    pub deletion_buttons: Vec<(Rect, bool)>,
     pub session_rows: Vec<(u16, usize)>,
     pub session: Option<SessionInfo>,
     next_auto_approve: bool,
@@ -91,6 +92,7 @@ impl App {
             selected: 0,
             deleting: None,
             deletion_shown: false,
+            deletion_buttons: vec![],
             session_rows: vec![],
             session: None,
             next_auto_approve: false,
@@ -1243,6 +1245,23 @@ impl App {
 
     async fn mouse(&mut self, event: MouseEvent) -> Result<()> {
         let point = (event.column, event.row).into();
+        if self.deleting.is_some() {
+            if self.deletion_shown
+                && event.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(&(_, delete)) = self
+                    .deletion_buttons
+                    .iter()
+                    .find(|(area, _)| area.contains(point))
+            {
+                if delete {
+                    let target = self.deleting.take().unwrap();
+                    self.confirm_delete(target).await?;
+                } else {
+                    self.deleting = None;
+                }
+            }
+            return Ok(());
+        }
         if self.approvals.is_empty() {
             if let Some((_, input)) = &mut self.prompt {
                 input.mouse(event);
@@ -1548,6 +1567,9 @@ impl App {
                 self.menu_area = Rect::default();
                 self.toggle_rows.clear();
                 self.reset_review();
+            }
+            Event::Mouse(mouse) if self.deleting.is_some() => {
+                self.mouse(mouse).await?;
             }
             _ if self.deleting.is_some() => (),
             Event::Mouse(mouse) => self.mouse(mouse).await?,

@@ -88,6 +88,7 @@ impl App {
         self.reviewed = None;
         self.review_buttons.clear();
         self.pending_buttons.clear();
+        self.deletion_buttons.clear();
         self.review_area = Rect::default();
         self.toggle_rows.clear();
         self.deletion_shown = false;
@@ -168,23 +169,53 @@ impl App {
         }
         if let Some(target) = &self.deleting {
             self.deletion_shown = true;
-            let (question, label) = match target {
+            let (question, label, risk) = match target {
                 Deletion::Session(session) => (
                     " Delete session? ",
                     format!("#{} · {}", session.id, session.title),
+                    "Deletes the session and all of its threads. This cannot be undone.",
                 ),
-                Deletion::Thread { id, title } => (" Delete thread? ", format!("#{id} · {title}")),
+                Deletion::Thread { id, title } => (
+                    " Delete thread? ",
+                    format!("#{id} · {title}"),
+                    "Deletes this thread. This cannot be undone.",
+                ),
             };
-            let area = dialog(frame, screen, 64, 3, Block::bordered().title(question));
-            let title = clip(&label, usize::from(area.width));
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(title),
-                    Line::from(""),
-                    Line::from("Y delete · N / Esc cancel").fg(GOLD),
-                ]),
-                area,
+            let width = main.width.min(72).max(1);
+            let text_width = usize::from(width.saturating_sub(3)).max(1);
+            let mut lines: Vec<(Color, String)> = wrap(risk, text_width)
+                .into_iter()
+                .map(|line| (RED, line))
+                .collect();
+            lines.extend(wrap(&label, text_width).into_iter().map(|line| (INK, line)));
+            let max_body = usize::from(main.height.saturating_sub(3)).max(1);
+            let body = lines.len().clamp(1, max_body);
+            let block = Block::bordered().title(question.fg(GOLD).bold());
+            let area = dialog(frame, main, width, body as u16 + 1, block);
+            for (i, (color, text)) in lines.iter().take(body).enumerate() {
+                frame.render_widget(
+                    Line::from(vec![Span::raw(" "), text.as_str().fg(*color)]),
+                    row(area, i as u16),
+                );
+            }
+            let mut actions = row(area, body as u16);
+            actions.x = actions.x.saturating_add(1);
+            actions.width = actions.width.saturating_sub(2);
+            let delete = button(
+                frame,
+                &mut actions,
+                "[Delete Y]",
+                Style::new().fg(RED).bold(),
             );
+            self.deletion_buttons.push((delete, true));
+            button(frame, &mut actions, "  ", Style::default());
+            let cancel = button(
+                frame,
+                &mut actions,
+                "[Cancel N / Esc]",
+                Style::new().fg(GOLD).bold(),
+            );
+            self.deletion_buttons.push((cancel, false));
         } else if self.prompt.is_some() || (!self.menus.is_empty() && !slash) {
             let mut bounds = screen;
             bounds.height = main.bottom() - screen.y;

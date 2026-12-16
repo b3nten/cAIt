@@ -1875,6 +1875,30 @@ async fn compact_list_keeps_terminal_background_and_inline_commands() {
 }
 
 #[tokio::test]
+async fn deletion_dialog_matches_approval_controls_and_can_be_cancelled() {
+    let mut app = fixture();
+    app.sessions.push((
+        app.workspace.clone(),
+        SessionInfo {
+            id: 1,
+            workspace_id: app.workspace.id,
+            main_thread_id: None,
+            title: "Review notes".into(),
+            auto_approve: false,
+        },
+    ));
+    type_text(&mut app, "d").await;
+    let screen = render(&mut app, 80, 20);
+    assert!(screen.lines().any(|row| row.contains("┌ Delete session? ")));
+    assert!(screen.contains("Deletes the session and all of its threads"));
+    assert!(screen.contains("#1 · Review notes"));
+    assert!(screen.contains("[Delete Y]  [Cancel N / Esc]"));
+    app.handle(click(&screen, "Cancel N / Esc")).await.unwrap();
+    assert!(app.deleting.is_none());
+    assert!(!render(&mut app, 80, 20).contains("Delete session?"));
+}
+
+#[tokio::test]
 async fn queued_messages_render_above_the_notice_and_clear_from_a_button() {
     use cait_core::Script;
 
