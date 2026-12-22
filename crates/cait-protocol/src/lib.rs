@@ -5,12 +5,11 @@ pub use cait_agent::{
     ConfiguredEntry, Event, EventKind, History, HistoryItem, IdleReason, PendingKind,
     PendingMessage, QueueId, SettingsChange, ThreadId, TurnId, TurnOutcome,
 };
-pub use cait_auth::OAuthConfig;
 use cait_core::{Message, Reasoning, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 pub const ENDPOINT_FILE: &str = "server.json";
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -201,7 +200,6 @@ pub struct ProviderInfo {
 pub struct ProviderRegistration {
     pub id: String,
     pub api_key: Option<String>,
-    pub oauth: Option<OAuthConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

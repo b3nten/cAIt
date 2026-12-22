@@ -46,7 +46,6 @@ edition.workspace = true
 default-run = "cait"
 
 [dependencies]
-cait-auth.workspace = true
 cait-chat.workspace = true
 cait-client.workspace = true
 rpassword = "7.5"

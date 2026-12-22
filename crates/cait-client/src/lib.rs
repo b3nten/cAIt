@@ -8,8 +8,8 @@ use cait_core::{CompletionRequest, CompletionStream, Model, ModelError, ModelSpe
 pub use cait_protocol::{
     Approval, CancelScope, Checkpoint, ClientCommand, Command, CompactionId, CompactionOutcome,
     CompactionRecord, ConfiguredEntry, Endpoint, Event, EventKind, History, HistoryItem,
-    IdleReason, OAuthConfig, PendingKind, PendingMessage, ProviderInfo, ProviderRegistration,
-    QueueId, ReviewDecision, ReviewEvent, ServerEvent, ServerExtension, ServerHistory, ServerItem,
+    IdleReason, PendingKind, PendingMessage, ProviderInfo, ProviderRegistration, QueueId,
+    ReviewDecision, ReviewEvent, ServerEvent, ServerExtension, ServerHistory, ServerItem,
     SessionInfo, SessionOptions, SessionSnapshot, SettingsChange, StatusId, StatusRecord,
     StatusReport, ThreadId, ThreadInfo, TurnId, TurnOutcome, TurnStatus, WorkspaceInfo,
 };

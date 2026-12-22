@@ -1,12 +1,11 @@
 use std::io::{self, BufRead, IsTerminal};
 
-use cait_auth::OAuthConfig;
 use cait_client::{Client, ProviderRegistration};
 use clap::{Args, Subcommand};
 
 #[derive(Subcommand)]
 pub enum Action {
-    #[command(about = "Fetch models.dev models and save a key in the OS keychain")]
+    #[command(about = "Fetch models.dev models and save a credential in the OS keychain")]
     Add(Add),
     #[command(about = "List registered providers and their model counts")]
     List,
@@ -17,24 +16,14 @@ pub enum Action {
 #[derive(Args)]
 pub struct Add {
     provider: String,
-    #[arg(long, help = "Read one key from piped standard input", conflicts_with_all = ["oauth", "catalog_only"])]
-    key_stdin: bool,
     #[arg(
         long,
-        help = "Fetch models without supplying a credential",
-        conflicts_with = "oauth"
+        help = "Read one key from piped standard input",
+        conflicts_with = "catalog_only"
     )]
+    key_stdin: bool,
+    #[arg(long, help = "Fetch models without supplying a credential")]
     catalog_only: bool,
-    #[arg(long, requires_all = ["client_id", "authorization_url", "token_url"], help = "Sign in using an OAuth public client with PKCE")]
-    oauth: bool,
-    #[arg(long, requires = "oauth")]
-    client_id: Option<String>,
-    #[arg(long, requires = "oauth")]
-    authorization_url: Option<String>,
-    #[arg(long, requires = "oauth")]
-    token_url: Option<String>,
-    #[arg(long = "scope", requires = "oauth")]
-    scopes: Vec<String>,
 }
 
 impl Add {
@@ -48,19 +37,16 @@ impl Add {
             return Err("invalid provider ID".into());
         }
         let mut registration = ProviderRegistration {
-            id,
+            id: id.clone(),
             api_key: None,
-            oauth: None,
         };
-        if self.oauth {
-            let config = OAuthConfig {
-                client_id: self.client_id.ok_or("missing OAuth client ID")?,
-                authorization_url: self.authorization_url.ok_or("missing authorization URL")?,
-                token_url: self.token_url.ok_or("missing token URL")?,
-                scopes: self.scopes,
-            };
-            registration.api_key = Some(cait_auth::authorize(&config).await?);
-            registration.oauth = Some(config);
+        if id == "codex" {
+            if self.key_stdin {
+                return Err("codex uses browser sign-in; omit --key-stdin".into());
+            }
+            if !self.catalog_only {
+                registration.api_key = Some(cait_server::codex::authorize().await?);
+            }
         } else if !self.catalog_only {
             let secret = if self.key_stdin {
                 if io::stdin().is_terminal() {
@@ -144,5 +130,9 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["cait", "provider", "add", "openai", "--key-stdin"]).is_ok());
+        assert!(Cli::try_parse_from(["cait", "provider", "add", "codex"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["cait", "provider", "add", "codex", "--catalog-only"]).is_ok()
+        );
     }
 }

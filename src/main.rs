@@ -237,6 +237,7 @@ fn ask(args: AskArgs) -> Result<(), Box<dyn std::error::Error>> {
 fn default_model(provider: &str) -> &'static str {
     match provider {
         "openai" => "gpt-4o-mini",
+        "codex" => "gpt-5.3-codex",
         "anthropic" => "claude-sonnet-4-5",
         "open-router" | "openrouter" => "deepseek/deepseek-chat",
         _ => "deepseek-chat",

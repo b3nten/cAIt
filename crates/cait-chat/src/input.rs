@@ -1,4 +1,9 @@
-use std::{collections::VecDeque, ops::Range, sync::Arc};
+use std::{
+    collections::VecDeque,
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use arboard::Clipboard;
 use crossterm::event::{
@@ -10,12 +15,16 @@ use ratatui::{
     style::{Modifier, Style},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::commands;
 
+mod layout;
+
+use layout::{Layout, Position};
+
 const PASTE: &str = "\0";
 const HISTORY_LIMIT: usize = 64;
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 struct Paste {
@@ -132,71 +141,30 @@ impl Draft {
                 .unwrap_or(self.text.len() - self.cursor)
     }
 
-    fn layout(&self, width: u16) -> impl Iterator<Item = Stop<'_>> {
-        let width = width.max(1);
-        let mut pastes = self.pastes.iter();
-        let (mut row, mut x) = (0, 0u16);
-        self.text
-            .grapheme_indices(true)
-            .chain(std::iter::once((self.text.len(), "")))
-            .map(move |(at, grapheme)| {
-                let glyph = match grapheme {
-                    PASTE => {
-                        let label = &pastes.next().unwrap().label;
-                        &label[..label.len().min(width as usize)]
-                    }
-                    "\t" => &"    "[..usize::from(width.min(4))],
-                    "\n" => " ",
-                    "" => "",
-                    g if g.width() == 0
-                        || g.width() > width as usize
-                        || g.contains(char::is_control) =>
-                    {
-                        "�"
-                    }
-                    g => g,
-                };
-                let cells = glyph.width() as u16;
-                if grapheme != "\n" && cells.max(1) > width - x {
-                    row += 1;
-                    x = 0;
-                }
-                let stop = Stop {
-                    at,
-                    row,
-                    x: x.min(width - 1),
-                    glyph: if x == width { "" } else { glyph },
-                    paste: grapheme == PASTE,
-                };
-                if grapheme == "\n" {
-                    row += 1;
-                    x = 0;
-                } else {
-                    x += cells;
-                }
-                stop
-            })
+    fn layout(&self, width: u16) -> Layout<'_> {
+        Layout::new(&self.text, &self.pastes, width)
     }
 
-    fn position(&self, width: u16) -> Stop<'_> {
-        self.layout(width).find(|s| s.at == self.cursor).unwrap()
+    fn position(&self, width: u16) -> Position {
+        self.layout(width).caret(self.cursor)
     }
 
     fn hit(&self, width: u16, row: usize, x: u16) -> usize {
-        self.layout(width)
-            .take_while(|s| s.row <= row)
-            .filter(|s| s.row == row)
-            .min_by_key(|s| s.x.abs_diff(x))
-            .map_or(self.text.len(), |s| s.at)
+        self.layout(width).hit(row, x)
     }
 }
 
-struct Stop<'a> {
-    at: usize,
-    row: usize,
-    x: u16,
-    glyph: &'a str,
-    paste: bool,
+#[derive(Clone)]
+enum DragKind {
+    Char,
+    Word(Range<usize>),
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    at: Instant,
+    column: u16,
+    row: u16,
 }
 
 #[derive(Default)]
@@ -208,7 +176,9 @@ pub(crate) struct Input {
     area: Rect,
     top: usize,
     goal: Option<u16>,
-    dragging: bool,
+    drag: Option<DragKind>,
+    last_click: Option<Click>,
+    follow: bool,
 }
 
 impl Input {
@@ -237,7 +207,9 @@ impl Input {
         self.redo.clear();
         self.top = 0;
         self.goal = None;
-        self.dragging = false;
+        self.drag = None;
+        self.last_click = None;
+        self.follow = false;
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str, paste: Option<Paste>) {
@@ -250,6 +222,8 @@ impl Input {
         self.undo.push_back(self.draft.clone());
         self.redo.clear();
         self.goal = None;
+        self.follow = true;
+        self.last_click = None;
         self.draft.replace(range, text, paste);
     }
 
@@ -362,6 +336,7 @@ impl Input {
             self.draft.anchor = at;
         }
         self.goal = None;
+        self.follow = true;
     }
 
     fn vertical(&mut self, down: bool, extend: bool) {
@@ -394,7 +369,8 @@ impl Input {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        self.dragging = false;
+        self.drag = None;
+        self.last_click = None;
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = key
             .modifiers
@@ -426,6 +402,7 @@ impl Input {
                 if let Some(previous) = self.undo.pop_back() {
                     self.redo.push(std::mem::replace(&mut self.draft, previous));
                     self.goal = None;
+                    self.follow = true;
                 }
             }
             Char('z' | 'Z' | 'y') if ctrl => {
@@ -433,6 +410,7 @@ impl Input {
                     self.undo
                         .push_back(std::mem::replace(&mut self.draft, next));
                     self.goal = None;
+                    self.follow = true;
                 }
             }
             Char('w' | 'u') if ctrl => {
@@ -485,34 +463,115 @@ impl Input {
     }
 
     pub(crate) fn mouse(&mut self, mouse: MouseEvent) -> bool {
+        self.mouse_at(mouse, Instant::now())
+    }
+
+    fn mouse_at(&mut self, mouse: MouseEvent, now: Instant) -> bool {
         use MouseEventKind::*;
         let area = self.area;
         if area.is_empty() {
             return false;
         }
-        let extend = match mouse.kind {
-            Down(MouseButton::Left) if area.contains((mouse.column, mouse.row).into()) => {
-                self.dragging = true;
-                mouse.modifiers.contains(KeyModifiers::SHIFT)
-            }
-            Drag(MouseButton::Left) if self.dragging => true,
-            Up(MouseButton::Left) if self.dragging => {
-                self.dragging = false;
+        let inside = area.contains((mouse.column, mouse.row).into());
+
+        match mouse.kind {
+            ScrollUp | ScrollDown if inside => self.wheel(mouse.kind == ScrollUp, area),
+            Down(MouseButton::Left) if inside => {
+                let (at, cell) = self.pointer(area, mouse.column, mouse.row);
+                let extend = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                let double = mouse.modifiers.is_empty()
+                    && self.last_click.is_some_and(|click| {
+                        click.column == mouse.column
+                            && click.row == mouse.row
+                            && now.saturating_duration_since(click.at) <= DOUBLE_CLICK
+                    });
+                if extend {
+                    self.drag = Some(DragKind::Char);
+                    self.last_click = None;
+                    self.move_to(at, true);
+                } else if double {
+                    let word = word_range(&self.draft.text, at, cell);
+                    self.draft.anchor = word.start;
+                    self.draft.cursor = word.end;
+                    self.goal = None;
+                    self.follow = true;
+                    self.drag = Some(DragKind::Word(word));
+                    self.last_click = None;
+                } else {
+                    self.drag = Some(DragKind::Char);
+                    self.move_to(at, false);
+                    self.last_click = Some(Click {
+                        at: now,
+                        column: mouse.column,
+                        row: mouse.row,
+                    });
+                }
                 true
             }
-            _ => return false,
+            Drag(MouseButton::Left) if self.drag.is_some() => {
+                self.last_click = None;
+                let (at, cell) = self.pointer(area, mouse.column, mouse.row);
+                match self.drag.clone().unwrap() {
+                    DragKind::Char => self.move_to(at, true),
+                    DragKind::Word(base) => {
+                        let word = word_range(&self.draft.text, at, cell);
+                        let (anchor, cursor) = if word.start < base.start {
+                            (base.end, word.start)
+                        } else if word.end > base.end {
+                            (base.start, word.end)
+                        } else {
+                            (base.start, base.end)
+                        };
+                        self.draft.anchor = anchor;
+                        self.draft.cursor = cursor;
+                        self.goal = None;
+                        self.follow = true;
+                    }
+                }
+                true
+            }
+            Up(MouseButton::Left) if self.drag.is_some() => {
+                if self
+                    .last_click
+                    .is_some_and(|click| click.column != mouse.column || click.row != mouse.row)
+                {
+                    self.last_click = None;
+                }
+                self.drag = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn pointer(&self, area: Rect, column: u16, row: u16) -> (usize, Option<Range<usize>>) {
+        let row = (self.top + row as usize).saturating_sub(area.y as usize);
+        let x = column.saturating_sub(area.x);
+        let layout = self.draft.layout(area.width);
+        (
+            layout.hit(row, x),
+            layout.cell(row, x).map(|(start, end)| start..end),
+        )
+    }
+
+    fn wheel(&mut self, up: bool, area: Rect) -> bool {
+        let layout = self.draft.layout(area.width);
+        let max_top = layout.rows().len().saturating_sub(area.height as usize);
+        if max_top == 0 {
+            return false;
+        }
+        self.top = if up {
+            self.top.saturating_sub(3).min(max_top)
+        } else {
+            self.top.saturating_add(3).min(max_top)
         };
-        let row = (self.top + mouse.row as usize).saturating_sub(area.y as usize);
-        let at = self
-            .draft
-            .hit(area.width, row, mouse.column.saturating_sub(area.x));
-        self.move_to(at, extend);
+        self.follow = false;
+        self.last_click = None;
         true
     }
 
     pub(crate) fn height(&self, width: u16) -> u16 {
-        let rows = self.draft.layout(width).last().unwrap().row + 1;
-        u16::try_from(rows).unwrap_or(u16::MAX)
+        self.draft.layout(width).height()
     }
 
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
@@ -524,37 +583,117 @@ impl Input {
         if area.is_empty() {
             return;
         }
-        let mut layout = self.draft.layout(area.width);
-        let cursor = layout.find(|s| s.at == self.draft.cursor).unwrap();
+        let layout = self.draft.layout(area.width);
+        let cursor = layout.caret(self.draft.cursor);
         let height = area.height as usize;
-        let last_row = layout.last().map_or(cursor.row, |s| s.row);
-        self.top = self
-            .top
-            .min((last_row + 1).saturating_sub(height))
-            .clamp((cursor.row + 1).saturating_sub(height), cursor.row);
-        let selection = self.draft.selection();
-        for stop in self
-            .draft
-            .layout(area.width)
-            .skip_while(|s| s.row < self.top)
-            .take_while(|s| s.row < self.top + height)
-        {
-            let mut style = Style::default();
-            if stop.paste {
-                style = style.add_modifier(Modifier::ITALIC | Modifier::BOLD);
+        let max_top = layout.rows().len().saturating_sub(height);
+        if self.follow {
+            let mut top = self.top.min(max_top);
+            if cursor.row < top {
+                top = cursor.row;
+            } else if cursor.row >= top + height {
+                top = cursor.row + 1 - height;
             }
-            if selection.contains(&stop.at) {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            let y = area.y + (stop.row - self.top) as u16;
-            frame
-                .buffer_mut()
-                .set_string(area.x + stop.x, y, stop.glyph, style);
+            self.top = top.min(max_top);
+        } else {
+            self.top = self.top.min(max_top);
         }
-        if focused {
-            frame.set_cursor_position((area.x + cursor.x, area.y + (cursor.row - self.top) as u16));
+
+        let selection = self.draft.selection();
+        for (offset, row) in layout.rows().iter().skip(self.top).take(height).enumerate() {
+            let y = area.y + offset as u16;
+            for cell in &row.cells {
+                if cell.width == 0 || cell.x >= area.width {
+                    continue;
+                }
+                let mut style = Style::default();
+                if cell.paste {
+                    style = style.add_modifier(Modifier::ITALIC | Modifier::BOLD);
+                }
+                if selection.contains(&cell.at) {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                frame.buffer_mut().set_stringn(
+                    area.x + cell.x,
+                    y,
+                    cell.glyph,
+                    usize::from(cell.width.min(area.width - cell.x)),
+                    style,
+                );
+            }
+        }
+        if focused && cursor.row >= self.top && cursor.row < self.top + height {
+            frame.set_cursor_position((
+                area.x + cursor.x.min(area.width - 1),
+                area.y + (cursor.row - self.top) as u16,
+            ));
         }
     }
+}
+
+fn word_range(text: &str, at: usize, cell: Option<Range<usize>>) -> Range<usize> {
+    let at = at.min(text.len());
+    if let Some(cell) = cell {
+        if &text[cell.clone()] == PASTE {
+            return cell;
+        }
+        if let Some(word) = word_around(text, cell.start) {
+            return word;
+        }
+        if let Some(space) = whitespace_around(text, cell.start) {
+            return space;
+        }
+        return cell;
+    }
+
+    if at < text.len() && text[at..].starts_with(PASTE) {
+        return at..at + PASTE.len();
+    }
+    if at >= PASTE.len() && text[..at].ends_with(PASTE) {
+        return at - PASTE.len()..at;
+    }
+    let probe = if at < text.len() {
+        at
+    } else {
+        text.char_indices().next_back().map_or(0, |(i, _)| i)
+    };
+    if let Some(word) = word_around(text, probe) {
+        return word;
+    }
+    if let Some(space) = whitespace_around(text, probe) {
+        return space;
+    }
+    text.grapheme_indices(true)
+        .find(|(i, grapheme)| probe >= *i && probe < i + grapheme.len())
+        .map_or(at..at, |(i, grapheme)| i..i + grapheme.len())
+}
+
+fn word_around(text: &str, at: usize) -> Option<Range<usize>> {
+    text.unicode_word_indices()
+        .find(|(start, word)| *start <= at && at < *start + word.len())
+        .map(|(start, word)| start..start + word.len())
+}
+
+fn whitespace_around(text: &str, at: usize) -> Option<Range<usize>> {
+    let mut start = at;
+    while start > 0 {
+        let ch = text[..start].chars().next_back().unwrap();
+        if ch.is_whitespace() {
+            start -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut end = at;
+    while end < text.len() {
+        let ch = text[end..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start < end).then_some(start..end)
 }
 
 #[cfg(test)]
@@ -838,5 +977,180 @@ mod tests {
         assert!(!cells[(4, 3)].modifier.contains(Modifier::REVERSED));
         input.paste("-".into());
         assert_eq!(input.take(), "start\na-d");
+    }
+
+    fn shown(terminal: &Terminal<TestBackend>, area: Rect) -> Vec<String> {
+        let cells = terminal.backend().buffer();
+        (area.y..area.y + area.height)
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| cells[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn words_wrap_together_and_trailing_space_hangs() {
+        let mut input = Input::default();
+        input.insert("one two six");
+        assert_eq!(input.height(7), 2);
+        let area = Rect::new(1, 0, 7, 2);
+        let terminal = render(&mut input, area);
+        assert_eq!(shown(&terminal, area), ["one two", "six"]);
+
+        let mut cjk = Input::default();
+        cjk.insert("你好世界");
+        assert_eq!(cjk.height(4), 2);
+        let area = Rect::new(0, 0, 4, 2);
+        let terminal = render(&mut cjk, area);
+        // TestBackend leaves a blank symbol in the continuation cell of a
+        // double-width glyph, so the collected strings show that cell.
+        assert_eq!(shown(&terminal, area), ["你 好", "世 界"]);
+
+        let mut long = Input::default();
+        long.insert("abcdefghij");
+        assert_eq!(long.height(4), 3);
+        let area = Rect::new(0, 0, 4, 3);
+        let terminal = render(&mut long, area);
+        assert_eq!(shown(&terminal, area), ["abcd", "efgh", "ij"]);
+    }
+
+    #[test]
+    fn vertical_motion_and_selection_follow_wrapped_rows() {
+        let mut input = Input::default();
+        input.insert("one two six");
+        let area = Rect::new(0, 0, 7, 2);
+        render(&mut input, area);
+        press(&mut input, Up, NONE);
+        assert_eq!(&input.draft.text[..input.draft.cursor], "one");
+        press(&mut input, KeyCode::Down, NONE);
+        assert_eq!(input.draft.cursor, input.draft.text.len());
+
+        input.draft.anchor = "one ".len();
+        input.draft.cursor = input.draft.text.len();
+        let terminal = render(&mut input, area);
+        let cells = terminal.backend().buffer();
+        for x in 4..7 {
+            assert!(cells[(x, 0)].modifier.contains(Modifier::REVERSED));
+        }
+        for x in 0..3 {
+            assert!(cells[(x, 1)].modifier.contains(Modifier::REVERSED));
+        }
+    }
+
+    #[test]
+    fn double_click_selects_words_and_drags_by_word() {
+        use MouseEventKind::*;
+        let left = MouseButton::Left;
+        let now = Instant::now();
+        let mut input = Input::default();
+        input.insert("alpha beta gamma");
+        let area = Rect::new(0, 0, 20, 2);
+        render(&mut input, area);
+
+        assert!(input.mouse_at(mouse(Down(left), 2, 0), now));
+        assert!(input.mouse_at(mouse(Up(left), 2, 0), now + Duration::from_millis(10)));
+        assert!(input.mouse_at(mouse(Down(left), 2, 0), now + Duration::from_millis(100)));
+        assert_eq!(input.draft.expanded(input.draft.selection()), "alpha");
+        assert!(input.mouse_at(mouse(Up(left), 2, 0), now + Duration::from_millis(110)));
+
+        let later = now + Duration::from_millis(200);
+        assert!(input.mouse_at(mouse(Down(left), 6, 0), later));
+        assert!(input.mouse_at(mouse(Up(left), 6, 0), later + Duration::from_millis(10)));
+        assert!(input.mouse_at(mouse(Down(left), 6, 0), later + Duration::from_millis(100)));
+        assert_eq!(input.draft.expanded(input.draft.selection()), "beta");
+        assert!(input.mouse_at(mouse(Drag(left), 12, 0), later + Duration::from_millis(110)));
+        assert_eq!(input.draft.expanded(input.draft.selection()), "beta gamma");
+        assert!(input.mouse_at(mouse(Up(left), 12, 0), later + Duration::from_millis(120)));
+
+        // A slow second click is an ordinary click, not a word selection.
+        let slow = later + Duration::from_secs(2);
+        input.mouse_at(mouse(Down(left), 2, 0), slow);
+        input.mouse_at(mouse(Up(left), 2, 0), slow + Duration::from_millis(10));
+        input.mouse_at(mouse(Down(left), 2, 0), slow + Duration::from_millis(600));
+        assert!(input.draft.selection().is_empty());
+    }
+
+    #[test]
+    fn double_click_selects_a_whole_paste_and_wrapped_word() {
+        use MouseEventKind::*;
+        let left = MouseButton::Left;
+        let now = Instant::now();
+        let mut input = Input::default();
+        let pasted = "one\ntwo\nthree\nfour";
+        input.paste(pasted.into());
+        let area = Rect::new(0, 0, 30, 2);
+        render(&mut input, area);
+        input.mouse_at(mouse(Down(left), 3, 0), now);
+        input.mouse_at(mouse(Up(left), 3, 0), now + Duration::from_millis(10));
+        input.mouse_at(mouse(Down(left), 3, 0), now + Duration::from_millis(100));
+        assert_eq!(input.draft.expanded(input.draft.selection()), pasted);
+
+        let mut wrapped = Input::default();
+        wrapped.insert("one two six");
+        let area = Rect::new(0, 0, 7, 2);
+        render(&mut wrapped, area);
+        let later = now + Duration::from_secs(2);
+        wrapped.mouse_at(mouse(Down(left), 1, 1), later);
+        wrapped.mouse_at(mouse(Up(left), 1, 1), later + Duration::from_millis(10));
+        wrapped.mouse_at(mouse(Down(left), 1, 1), later + Duration::from_millis(100));
+        assert_eq!(wrapped.draft.expanded(wrapped.draft.selection()), "six");
+    }
+
+    #[test]
+    fn wheel_scrolls_the_input_independently_of_the_cursor() {
+        use MouseEventKind::*;
+        let mut input = Input::default();
+        input.insert("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8");
+        let area = Rect::new(0, 0, 10, 3);
+        let terminal = render(&mut input, area);
+        assert_eq!(shown(&terminal, area), ["line6", "line7", "line8"]);
+        assert_eq!(input.top, 5);
+
+        let now = Instant::now();
+        assert!(input.mouse_at(mouse(ScrollUp, 1, 1), now));
+        assert_eq!(input.top, 2);
+        let terminal = render(&mut input, area);
+        assert_eq!(shown(&terminal, area), ["line3", "line4", "line5"]);
+        assert_eq!(input.top, 2);
+        assert!(input.draft.selection().is_empty());
+
+        // Scrolling past either end is consumed while the input overflows.
+        assert!(input.mouse_at(mouse(ScrollUp, 1, 1), now));
+        assert!(input.mouse_at(mouse(ScrollUp, 1, 1), now));
+        assert_eq!(input.top, 0);
+        assert!(input.mouse_at(mouse(ScrollUp, 1, 1), now));
+        assert_eq!(input.top, 0);
+        assert!(input.mouse_at(mouse(ScrollDown, 1, 1), now));
+        assert!(input.mouse_at(mouse(ScrollDown, 1, 1), now));
+        assert_eq!(input.top, 5);
+        assert!(input.mouse_at(mouse(ScrollDown, 1, 1), now));
+
+        // Typing brings the cursor back into view.
+        input.mouse_at(mouse(ScrollUp, 1, 1), now);
+        press(&mut input, Char('x'), NONE);
+        let terminal = render(&mut input, area);
+        assert_eq!(shown(&terminal, area), ["line6", "line7", "line8x"]);
+        assert_eq!(input.top, 5);
+    }
+
+    #[test]
+    fn wheel_bubbles_when_outside_or_when_there_is_nothing_to_scroll() {
+        use MouseEventKind::*;
+        let mut input = Input::default();
+        input.insert("one line");
+        let area = Rect::new(2, 1, 10, 3);
+        render(&mut input, area);
+        let now = Instant::now();
+        assert!(!input.mouse_at(mouse(ScrollUp, 3, 2), now));
+        assert!(!input.mouse_at(mouse(ScrollDown, 0, 0), now));
+
+        input.insert("\nline2\nline3\nline4\nline5");
+        render(&mut input, area);
+        assert!(input.mouse_at(mouse(ScrollUp, 3, 2), now));
+        assert!(!input.mouse_at(mouse(ScrollUp, 1, 0), now));
     }
 }

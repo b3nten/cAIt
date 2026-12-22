@@ -97,6 +97,7 @@ enum Entry {
 #[derive(Default)]
 struct ReasoningRow {
     text: String,
+    requested: bool,
     expanded: bool,
     done: bool,
     top: usize,
@@ -106,7 +107,8 @@ struct ReasoningRow {
 impl ReasoningRow {
     fn render(&mut self, lines: &mut Vec<Line<'static>>, width: usize, height: usize) {
         let text = self.text.trim_matches(['\r', '\n']);
-        if text.trim().is_empty() {
+        let readable = !text.trim().is_empty();
+        if !readable && !self.done && !self.requested {
             return;
         }
         let (symbol, color) = if self.done {
@@ -115,7 +117,10 @@ impl ReasoningRow {
             ("…", DIM)
         };
         let mut header = Line::from(vec![symbol.fg(color), " computing".fg(DIM)]);
-        if !self.expanded {
+        if readable {
+            header.push_span(if self.expanded { " ▾" } else { " ▸" }.fg(DIM));
+        }
+        if !readable || !self.expanded {
             lines.push(header);
             return;
         }
@@ -469,11 +474,10 @@ impl Transcript {
             .enumerate()
             .skip(first)
             .take_while(move |&(_, &start)| start < top + height)
-            .filter(|&(index, _)| {
-                matches!(
-                    self.history[index],
-                    Entry::Tool(_) | Entry::Reasoning(_) | Entry::Compaction(_)
-                )
+            .filter(|&(index, _)| match &self.history[index] {
+                Entry::Reasoning(row) => !row.text.trim().is_empty(),
+                Entry::Tool(_) | Entry::Compaction(_) => true,
+                _ => false,
             })
             .flat_map(move |(index, &start)| {
                 let end = self
@@ -485,11 +489,23 @@ impl Transcript {
             })
     }
 
-    pub fn push_reasoning(&mut self, text: &str) {
-        let index = *self.live_reasoning.get_or_insert_with(|| {
+    pub fn begin_reasoning(&mut self) {
+        let index = self.reasoning_index();
+        if let Entry::Reasoning(row) = &mut self.history[index] {
+            row.requested = true;
+            self.invalidate(index);
+        }
+    }
+
+    fn reasoning_index(&mut self) -> usize {
+        *self.live_reasoning.get_or_insert_with(|| {
             self.history.push(Entry::Reasoning(ReasoningRow::default()));
             self.history.len() - 1
-        });
+        })
+    }
+
+    pub fn push_reasoning(&mut self, text: &str) {
+        let index = self.reasoning_index();
         if let Entry::Reasoning(row) = &mut self.history[index] {
             let redraw = row.expanded || row.text.trim().is_empty();
             row.text.push_str(text);
@@ -522,6 +538,23 @@ impl Transcript {
         let mut live = self.take_reasoning();
         if let Some(usage) = message.usage {
             self.context = Context::Reported(usage);
+        }
+        if message.role == Role::Assistant
+            && !message
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::Reasoning { text } if !text.trim().is_empty()))
+        {
+            // Some streams supply a summary only in deltas, not the final message.
+            let mut row = live.take().unwrap_or_default();
+            let used_reasoning = message
+                .usage
+                .and_then(|usage| usage.reasoning_tokens)
+                .is_some_and(|n| n > 0);
+            if !row.text.trim().is_empty() || used_reasoning {
+                row.done = true;
+                self.history.push(Entry::Reasoning(row));
+            }
         }
         let speaker = match message.role {
             Role::User => Some("You"),
@@ -1323,7 +1356,7 @@ mod tests {
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            ["✓ computing", "", "Cait", "final", ""]
+            ["✓ computing ▸", "", "Cait", "final", ""]
         );
         let header = &transcript.visible(40, 10)[0];
         assert_eq!(header.spans[0].style.fg, Some(GREEN));

@@ -437,6 +437,7 @@ impl App {
                 }
                 self.error(reason);
             }
+            EventKind::ReasoningRequested => self.transcript.begin_reasoning(),
             EventKind::Delta { delta } => {
                 self.started.get_or_insert_with(Instant::now);
                 match delta {
@@ -530,6 +531,11 @@ impl App {
     }
 
     async fn send(&mut self, text: &str) -> Result<()> {
+        let steer = self.busy() && !self.compacting;
+        self.deliver(text, steer).await
+    }
+
+    async fn deliver(&mut self, text: &str, steer: bool) -> Result<()> {
         let was_enabled = self.auto_approve();
         if self.live.is_none() {
             if self.thread.is_some() {
@@ -551,14 +557,29 @@ impl App {
         if !was_enabled && self.auto_approve() {
             return Err("Auto-approve was turned on elsewhere. Use /auto-approve to turn it off or resend to continue.".into());
         }
-        self.live.as_mut().unwrap().say(text.to_owned()).await?;
+        let live = self.live.as_mut().unwrap();
+        if steer {
+            live.interject(text.to_owned()).await?;
+        } else {
+            live.say(text.to_owned()).await?;
+        }
         self.retryable = false;
         self.cancel_armed = false;
         self.transcript.top = None;
-        if self.busy() {
+        if !steer && self.busy() {
             self.note("Message queued for the next turn");
         }
         Ok(())
+    }
+
+    pub(crate) async fn queue(&mut self, text: String) -> Result<()> {
+        if text.trim().is_empty() {
+            return Err("Use /queue <text> while a turn is running".into());
+        }
+        if !self.busy() {
+            return Err("No turn is running to queue for".into());
+        }
+        self.deliver(&text, false).await
     }
 
     async fn interrupt_turn(&mut self) -> Result<()> {
@@ -1315,6 +1336,13 @@ impl App {
         }
         match event.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if self.approvals.is_empty()
+                    && self.menus.is_empty()
+                    && !self.on_list()
+                    && self.input.mouse(event)
+                {
+                    return Ok(());
+                }
                 let amount = if event.kind == MouseEventKind::ScrollUp {
                     -3
                 } else {

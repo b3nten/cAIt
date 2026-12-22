@@ -26,6 +26,16 @@ pub(crate) struct WorkspaceTools {
     pub external: Option<Arc<ExternalFiles>>,
 }
 
+impl Workspaces {
+    /// The configured legacy workspace root, when one is set. Sessions without
+    /// a bound directory use this root for their tools and instructions.
+    pub(crate) fn configured_root(&self) -> Option<&Path> {
+        self.trusted_root
+            .as_deref()
+            .or(self.read_only_root.as_deref())
+    }
+}
+
 impl WorkspaceTools {
     fn confined(tools: Toolbox) -> Self {
         Self {

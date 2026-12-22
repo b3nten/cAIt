@@ -143,18 +143,16 @@ impl Args {
 #[async_trait]
 impl Tool for Edit {
     fn spec(&self) -> ToolSpec {
-        let description = "Change a file by replacing exact strings, or by replacing a range of lines. Prefer this \
-            over sed, python or any shell command for editing: it confines each change, checks that \
-            the text occurs exactly once, and reports the lines it touched. Pass \"edits\": one \
-            replacement or several, applied in order, each seeing the result of the ones before it, \
-            and nothing is written unless every one of them matches, so a bad edit cannot leave \
-            half a change behind. old_string must match the file exactly, indentation included; \
-            copy it from read without the line numbers read adds. When it does not match exactly, \
-            the nearest block with the same lines is replaced instead and the reply says so: re-read \
-            the file before editing it again. When line numbers are easier than quoting text, pass \
-            \"start\" and \"end\" (1-based, inclusive) with \"new_string\" instead: those lines are \
-            replaced, an empty new_string deletes them, and \"expect\", the current text of line \
-            start, refuses the edit if the file changed under you.";
+        let description = "Change a file. Pass path and exactly ONE of these forms; omit all fields \
+            from the other form. Prefer edit over sed, python or shell commands.\n\
+            Text: {\"path\":\"file\",\"edits\":[{\"old_string\":\"before\",\"new_string\":\"after\"}]}. \
+            Put new_string inside each edit, never at the top level. Edits apply in order, all or \
+            nothing. Copy old_string exactly, including indentation, without read's line numbers. \
+            It must occur once unless replace_all is true. If the nearest block matches instead, \
+            the reply says so; re-read before editing again.\n\
+            Lines: {\"path\":\"file\",\"start\":3,\"new_string\":\"after\"}. Omit edits. Optional end \
+            defaults to start (1-based, inclusive). Empty new_string deletes the lines. Optional \
+            expect must match the current text of the first line.";
         ToolSpec {
             name: "edit".into(),
             description: description.into(),
@@ -166,7 +164,8 @@ impl Tool for Edit {
                     },
                     "edits": {
                         "type": "array",
-                        "description": "the changes to make, applied in order; a single change is a list of one",
+                        "minItems": 1,
+                        "description": "Text mode only. Apply in order. Omit start, end, expect and top-level new_string.",
                         "items": {
                             "type": "object",
                             "properties": {

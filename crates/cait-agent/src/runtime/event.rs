@@ -143,6 +143,8 @@ pub enum EventKind {
     TurnStarted {
         turn: TurnId,
     },
+    /// A model round requested reasoning, before any visible stream content.
+    ReasoningRequested,
     Delta {
         delta: Delta,
     },

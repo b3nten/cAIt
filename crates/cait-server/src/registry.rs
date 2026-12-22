@@ -1,5 +1,6 @@
+use crate::codex::Tokens as CodexTokens;
 use async_trait::async_trait;
-use cait_auth::{Keychain, OAuthConfig, Tokens};
+use cait_auth::Keychain;
 use cait_core::{
     CompletionRequest, CompletionStream, Model, ModelError, ModelSpec,
     model::genai::{GenaiModel, Provider},
@@ -34,6 +35,10 @@ fn native(id: &str) -> Option<Provider> {
     }
 }
 
+fn catalog_id(id: &str) -> &str {
+    if id == "codex" { "openai" } else { id }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Registered {
     info: ProviderInfo,
@@ -64,7 +69,7 @@ fn parse_catalog(id: &str, bytes: &[u8]) -> io::Result<Registered> {
     let mut catalog: BTreeMap<String, CatalogEntry> = serde_json::from_slice(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid models.dev catalog"))?;
     let entry = catalog
-        .remove(id)
+        .remove(catalog_id(id))
         .ok_or_else(|| invalid("unknown models.dev provider ID"))?;
     let models: Vec<_> = entry
         .models
@@ -127,22 +132,18 @@ struct Credential {
 #[derive(Serialize, Deserialize)]
 enum Secret {
     ApiKey(String),
-    OAuth(OAuthConfig, Tokens),
+    Codex(CodexTokens),
 }
 
 impl Secret {
-    fn parse(key: Option<String>, oauth: Option<OAuthConfig>) -> io::Result<Option<Self>> {
-        match (key, oauth) {
-            (None, None) => Ok(None),
-            (None, Some(_)) => Err(invalid("missing OAuth token bundle")),
-            (Some(key), Some(config)) => {
-                config.validate()?;
-                Ok(Some(Self::OAuth(config, Tokens::parse(&key)?)))
-            }
-            (Some(key), None) if key.trim().is_empty() || key.chars().any(char::is_control) => {
+    fn parse(provider: &str, key: Option<String>) -> io::Result<Option<Self>> {
+        match (provider, key) {
+            (_, None) => Ok(None),
+            ("codex", Some(bundle)) => Ok(Some(Self::Codex(CodexTokens::parse(&bundle)?))),
+            (_, Some(key)) if key.trim().is_empty() || key.chars().any(char::is_control) => {
                 Err(invalid("invalid provider API key"))
             }
-            (Some(key), None) => Ok(Some(Self::ApiKey(key))),
+            (_, Some(key)) => Ok(Some(Self::ApiKey(key))),
         }
     }
 }
@@ -206,7 +207,7 @@ impl Registry {
     }
 
     pub(crate) async fn add(&self, registration: ProviderRegistration) -> io::Result<ProviderInfo> {
-        let ProviderRegistration { id, api_key, oauth } = registration;
+        let ProviderRegistration { id, api_key } = registration;
         if id.is_empty()
             || id.len() > 128
             || !id.bytes().all(|b| {
@@ -215,7 +216,7 @@ impl Registry {
         {
             return Err(invalid("invalid provider ID"));
         }
-        let secret = Secret::parse(api_key, oauth)?;
+        let secret = Secret::parse(&id, api_key)?;
         let catalog = fetch_catalog().await?;
         let entry = spawn_blocking(move || parse_catalog(&id, &catalog))
             .await
@@ -266,15 +267,15 @@ impl Registry {
     }
 
     fn store_credential(&self, id: &str, secret: Secret) -> io::Result<String> {
-        if native(id).is_none() {
+        if id != "codex" && native(id).is_none() {
             return Err(invalid(
                 "no native adapter for this provider; use --catalog-only to list models",
             ));
         }
-        if matches!(secret, Secret::OAuth(..))
-            && matches!(id, "anthropic" | "google" | "gemini" | "minimax")
-        {
-            return Err(invalid("provider adapter does not use OAuth bearer tokens"));
+        if (id == "codex") != matches!(secret, Secret::Codex(..)) {
+            return Err(invalid(
+                "codex requires a Codex sign-in credential and other providers require an API key",
+            ));
         }
         let nonce = getrandom::u64()
             .map_err(|_| io::Error::other("could not allocate keychain account"))?;
@@ -319,7 +320,7 @@ impl Registry {
             spec.provider = provider.into();
             return Ok(Arc::new(ExactProvider { spec, inner }));
         };
-        if native(provider).is_none() {
+        if provider != "codex" && native(provider).is_none() {
             return Err(ModelError::BadModel {
                 model: model.into(),
                 message: format!("{provider} is catalog-only; no native adapter is available"),
@@ -365,7 +366,10 @@ struct RegisteredModel {
 
 impl RegisteredModel {
     async fn provider(&self) -> io::Result<Provider> {
-        let guard = self.refresh.clone().lock_owned().await;
+        if self.spec.provider == "codex" {
+            return self.codex_provider().await;
+        }
+        let _guard = self.refresh.clone().lock_owned().await;
         let id = &self.spec.provider;
         let entry = self
             .registry
@@ -388,29 +392,54 @@ impl RegisteredModel {
         }
         let key = match credential.secret {
             Secret::ApiKey(key) => key,
-            Secret::OAuth(config, mut tokens) => {
-                let vault = self.registry.vault.clone();
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let refreshed = tokens.refresh_if_needed(&config).await?;
-                    let key = tokens.access_token().to_owned();
-                    if refreshed {
-                        let updated = Credential {
-                            provider: credential.provider,
-                            secret: Secret::OAuth(config, tokens),
-                        };
-                        let value = serde_json::to_string(&updated)?;
-                        spawn_blocking(move || vault.set(&account, &value))
-                            .await
-                            .map_err(io::Error::other)??;
-                    }
-                    Ok::<_, io::Error>(key)
-                })
-                .await
-                .map_err(io::Error::other)??
-            }
+            Secret::Codex(_) => return Err(invalid("provider requires an API key credential")),
         };
         Ok(provider.with_key(key))
+    }
+
+    async fn codex_provider(&self) -> io::Result<Provider> {
+        let _guard = self.refresh.clone().lock_owned().await;
+        let id = &self.spec.provider;
+        let entry = self
+            .registry
+            .lookup(id)?
+            .ok_or_else(|| invalid("provider is no longer registered"))?;
+        let account = entry.account.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "codex is not signed in; run `cait provider add codex`",
+            )
+        })?;
+        let vault = self.registry.vault.clone();
+        let name = account.clone();
+        let raw = spawn_blocking(move || vault.get(&name))
+            .await
+            .map_err(io::Error::other)??;
+        let credential: Credential =
+            serde_json::from_str(&raw).map_err(|_| invalid("invalid keychain credential"))?;
+        if credential.provider != *id {
+            return Err(invalid("credential does not match provider endpoint"));
+        }
+        let Secret::Codex(mut tokens) = credential.secret else {
+            return Err(invalid("codex requires a Codex sign-in credential"));
+        };
+        let refreshed = tokens.refresh_if_needed().await?;
+        let key = tokens.access_token().to_owned();
+        let account_id = tokens.account_id().to_owned();
+        if refreshed {
+            let updated = Credential {
+                provider: credential.provider,
+                secret: Secret::Codex(tokens),
+            };
+            let value = serde_json::to_string(&updated)?;
+            let vault = self.registry.vault.clone();
+            spawn_blocking(move || vault.set(&account, &value))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        Ok(Provider::codex()
+            .with_key(key)
+            .with_header("chatgpt-account-id", account_id))
     }
 }
 
@@ -447,7 +476,7 @@ mod tests {
             "api": "https://untrusted.invalid/",
             "models": {"model": {}}
         },
-        "openai": {"models": {"a": {}}},
+        "openai": {"models": {"a": {"limit": {"context": 4096}}}},
         "empty": {"models": {}}
     }"#;
 
@@ -490,6 +519,10 @@ mod tests {
     fn only_exact_catalog_ids_and_non_routing_model_names_are_imported() {
         assert_eq!(entry("openrouter").context_windows["a/model"], 8192);
         assert_eq!(entry("openrouter").info.models, ["a/model", "z/model:free"]);
+        let codex = entry("codex");
+        assert_eq!(codex.info.id, "codex");
+        assert_eq!(codex.info.models, ["a"]);
+        assert_eq!(codex.context_windows["a"], 4096);
         for id in ["open-router", "OpenRouter", "empty", "not-listed"] {
             assert!(parse_catalog(id, FIXTURE).is_err());
         }
@@ -552,32 +585,40 @@ mod tests {
         assert!(error.to_string().contains("keychain locked"));
     }
 
+    fn codex_bundle(access: &str, refresh: &str, account: &str) -> String {
+        serde_json::json!({
+            "access_token": access,
+            "refresh_token": refresh,
+            "expires_at": 4_000_000_000u64,
+            "account_id": account,
+        })
+        .to_string()
+    }
+
     #[tokio::test]
-    async fn oauth_bundle_stays_in_keychain_and_credentials_are_replaced_atomically() {
+    async fn codex_bundle_stays_in_keychain_and_credentials_are_replaced_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(FakeVault::default());
         let registry = registry(dir.path(), vault.clone());
-        let config = OAuthConfig {
-            client_id: "client".into(),
-            authorization_url: "https://login.invalid/authorize".into(),
-            token_url: "https://login.invalid/token".into(),
-            scopes: vec![],
-        };
         let secret = Secret::parse(
-            Some(r#"{"access_token":"sample-access","refresh_token":"sample-refresh"}"#.into()),
-            Some(config),
+            "codex",
+            Some(codex_bundle(
+                "sample-access",
+                "sample-refresh",
+                "sample-account",
+            )),
         )
         .unwrap();
-        registry.register(entry("openai"), secret).await.unwrap();
+        registry.register(entry("codex"), secret).await.unwrap();
         let previous = registry
-            .lookup("openai")
+            .lookup("codex")
             .unwrap()
             .unwrap()
             .account
             .clone()
             .unwrap();
         let metadata = fs::read_to_string(&registry.path).unwrap();
-        for value in ["sample-access", "sample-refresh", "login.invalid"] {
+        for value in ["sample-access", "sample-refresh", "sample-account"] {
             assert!(!metadata.contains(value));
             assert!(vault.get(&previous).unwrap().contains(value));
         }
@@ -585,18 +626,48 @@ mod tests {
         bad_path.path = dir.path().join("missing").join("providers.json");
         assert!(
             bad_path
-                .register(entry("openai"), Some(Secret::ApiKey("failed".into())))
+                .register(
+                    entry("codex"),
+                    Secret::parse("codex", Some(codex_bundle("failed", "failed", "failed")),)
+                        .unwrap(),
+                )
                 .await
                 .is_err()
         );
         assert_eq!(vault.0.lock().unwrap().len(), 1);
         assert!(vault.get(&previous).is_ok());
         registry
-            .register(entry("openai"), Some(Secret::ApiKey("replacement".into())))
+            .register(
+                entry("codex"),
+                Secret::parse(
+                    "codex",
+                    Some(codex_bundle("replacement", "replacement", "replacement")),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         assert!(vault.get(&previous).is_err());
         assert_eq!(vault.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn codex_resolves_only_registered_models_and_requires_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(FakeVault::default());
+        let registry = registry(dir.path(), vault.clone());
+        assert!(registry.resolve("codex", "a").is_err());
+        registry.register(entry("codex"), None).await.unwrap();
+        let model = registry.resolve("codex", "a").unwrap();
+        assert_eq!(model.spec().provider, "codex");
+        assert_eq!(model.spec().name, "a");
+        assert!(registry.resolve("codex", "unknown").is_err());
+        let Err(error) = model.stream(&CompletionRequest::user("offline")).await else {
+            panic!("expected sign-in error");
+        };
+        assert!(error.to_string().contains("not signed in"));
+        assert!(registry.providers().unwrap()[0].models == ["a"]);
+        assert!(Secret::parse("codex", Some("raw-api-key".into())).is_err());
     }
 
     #[tokio::test]
@@ -653,11 +724,11 @@ mod tests {
             ("../x", "example"),
             ("openai", ""),
             ("openai", "line\nbreak"),
+            ("codex", "not-a-token-bundle"),
         ] {
             let request = ProviderRegistration {
                 id: id.into(),
                 api_key: Some(key.into()),
-                oauth: None,
             };
             assert_eq!(
                 registry.add(request).await.unwrap_err().kind(),

@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use cait_agent::{Command, SettingsChange};
 use cait_client::{Client, EventKind, IdleReason, Session, SessionOptions};
 use cait_core::{Script, ScriptedModel};
-use cait_server::Server;
+use cait_server::{Config, Server, config::TitleModel};
 use tokio::time::timeout;
 
 async fn turn(thread: &mut Session, prompt: &str) {
@@ -202,6 +202,88 @@ async fn a_new_model_is_announced_on_the_next_turn_and_never_stored() {
                 .all(|message| !message.text().contains("<environment>")),
             "the block reached the transcript"
         );
+    })
+    .await
+    .unwrap();
+    service.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agents_md_instructions_follow_the_persona_and_stay_stable_across_turns() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    std::fs::write(config_dir.path().join("prompt.md"), "Be terse.\n").unwrap();
+    std::fs::write(config_dir.path().join("AGENTS.md"), "global guidance\n").unwrap();
+    std::fs::write(
+        workspace_dir.path().join("AGENTS.md"),
+        "workspace guidance\n",
+    )
+    .unwrap();
+    Config {
+        title_model: TitleModel::Disabled,
+        read_only_workspace: Some(workspace_dir.path().into()),
+        ..Config::default()
+    }
+    .save(&config_dir.path().join(Config::FILE_NAME))
+    .unwrap();
+    let model = Arc::new(ScriptedModel::named(
+        "main",
+        vec![Script::says("ok"), Script::says("again")],
+    ));
+    let provider = model.clone();
+    let listener = Server::load_or_init_in(config_dir.path())
+        .unwrap()
+        .with_configured_workspace()
+        .unwrap()
+        .with_resolver(move |_, _| Ok(provider.clone()))
+        .bind()
+        .await
+        .unwrap();
+    let client = Client::new(listener.endpoint().clone());
+    let service = tokio::spawn(listener.serve());
+    timeout(Duration::from_secs(5), async {
+        let mut thread = client
+            .create(SessionOptions::new("mock", "main"))
+            .await
+            .unwrap();
+        turn(&mut thread, "hello").await;
+        turn(&mut thread, "again").await;
+
+        let requests = model.requests();
+        let system = requests[0].system.clone().unwrap();
+        let global_block = format!(
+            "<user_instructions path=\"{}\">\nglobal guidance\n</user_instructions>",
+            config_dir.path().join("AGENTS.md").display()
+        );
+        let project_block = format!(
+            "<project_instructions path=\"{}\">\nworkspace guidance\n</project_instructions>",
+            workspace_dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("AGENTS.md")
+                .display()
+        );
+        assert!(
+            system.starts_with(&format!(
+                "Be terse.\n\n{global_block}\n\n{project_block}\n\n<environment>\n"
+            )),
+            "{system}"
+        );
+        assert!(system.ends_with("</environment>"), "{system}");
+        assert_eq!(requests[1].system.as_deref(), Some(system.as_str()));
+
+        let history = client
+            .attach(thread.id())
+            .await
+            .unwrap()
+            .snapshot()
+            .messages();
+        assert!(history.iter().all(|message| {
+            !message.text().contains("global guidance")
+                && !message.text().contains("workspace guidance")
+        }));
     })
     .await
     .unwrap();

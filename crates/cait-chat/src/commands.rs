@@ -362,12 +362,16 @@ command! {
 command! {
     queue {
         name: "queue",
-        hint: "Review or clear pending messages",
-        args: none,
+        hint: "Queue for the next turn · /queue [text]",
+        args: optional,
     }
 
-    async fn run(app, _args) {
-        app.open_queue()
+    async fn run(app, args) {
+        if args.is_empty() {
+            app.open_queue()
+        } else {
+            app.queue(args.to_owned()).await
+        }
     }
 }
 

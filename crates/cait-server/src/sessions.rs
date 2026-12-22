@@ -1,7 +1,7 @@
 use crate::{
     Server,
     approval::{ApprovalRequest, Reviewed},
-    context,
+    context, instructions,
     review::{ModelReviewer, REVIEW_TIMEOUT, ReviewSetup, ReviewThread, Reviewer},
     server::Resolver,
     store::Store,
@@ -358,6 +358,12 @@ impl Sessions {
                     .as_ref()
                     .and_then(|tools| tools.external.as_ref())
                     .map(|external| external.root().to_owned())
+            })
+            .or_else(|| {
+                self.server
+                    .workspaces
+                    .as_ref()
+                    .and_then(|roots| roots.configured_root().map(Path::to_path_buf))
             });
         let review_thread = {
             let identity = identity.clone();
@@ -394,12 +400,15 @@ impl Sessions {
             events,
         ));
         // The system prompt is the client's, else the operator's `prompt.md`,
-        // else cait's own. The environment block always comes last: it is
-        // fact about the session, not part of anyone's persona.
+        // else cait's own. User and workspace AGENTS.md follow the persona,
+        // and the environment block always comes last: it is fact about the
+        // session, not part of anyone's persona.
         let persona = match &options.system {
             Some(system) => system.clone(),
             None => crate::prompt::chat(self.server.config_dir())?,
         };
+        let agents =
+            instructions::system_block(self.server.config_dir(), workspace_root.as_deref());
         let spec = model.spec();
         let context = Arc::new(context::Context::new(format!(
             "{}/{}",
@@ -418,7 +427,7 @@ impl Sessions {
                 resolve: self.server.resolve.clone(),
             }))
             .tools(tools)
-            .system(context.system(&persona))
+            .system(context.system(&persona, &agents))
             .context(context);
         if let Some(level) = options.reasoning {
             builder = builder.reasoning(level);

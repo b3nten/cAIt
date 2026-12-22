@@ -1,8 +1,10 @@
 //! Configuration, process lifecycle, authenticated local transport and sessions.
 mod approval;
 mod bash;
+pub mod codex;
 mod context;
 mod host;
+mod instructions;
 mod registry;
 mod review;
 mod sessions;

@@ -730,6 +730,13 @@ impl Driver {
         let model = self.agent.model.clone();
         let tools = self.agent.tools.clone();
         let failed = |e: cait_core::ModelError| Stop::Error(e.into());
+        use cait_core::Reasoning;
+        if !matches!(
+            request.reasoning,
+            None | Some(Reasoning::Off | Reasoning::Budget(0))
+        ) {
+            self.emit(EventKind::ReasoningRequested);
+        }
         let mut stream = self
             .wait(deadline, Phase::Completion, model.stream(&request))
             .await?

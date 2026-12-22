@@ -45,14 +45,22 @@ impl Context {
         }
     }
 
-    /// The system prompt: the persona, then the state of the session. The
-    /// block always comes last, whatever the persona says, because it is fact
-    /// about the session rather than part of anyone's voice.
-    pub fn system(&self, persona: &str) -> String {
-        match persona.trim_end() {
-            "" => self.environment.clone(),
-            persona => format!("{persona}\n\n{}", self.environment),
+    /// The system prompt: the persona, any preloaded instructions, then the
+    /// state of the session. The environment block always comes last, whatever
+    /// the other sections say, because it is fact about the session rather
+    /// than part of anyone's voice.
+    pub fn system(&self, persona: &str, instructions: &str) -> String {
+        let mut blocks = Vec::new();
+        let persona = persona.trim_end();
+        if !persona.is_empty() {
+            blocks.push(persona);
         }
+        let instructions = instructions.trim();
+        if !instructions.is_empty() {
+            blocks.push(instructions);
+        }
+        blocks.push(&self.environment);
+        blocks.join("\n\n")
     }
 
     /// Split out so a test can hold the clock still.
@@ -155,7 +163,7 @@ mod tests {
 
     #[test]
     fn the_system_prompt_names_the_time_and_the_model() {
-        let system = context("mock/main").system("Be brief.");
+        let system = context("mock/main").system("Be brief.", "");
         assert_eq!(
             system,
             format!(
@@ -165,8 +173,22 @@ mod tests {
     }
 
     #[test]
+    fn instructions_sit_between_the_persona_and_the_environment() {
+        let system = context("mock/main").system(
+            "Be brief.",
+            "<project_instructions>\nFollow these.\n</project_instructions>",
+        );
+        assert_eq!(
+            system,
+            format!(
+                "Be brief.\n\n<project_instructions>\nFollow these.\n</project_instructions>\n\n<environment>\nCurrent time: {AT}\nModel: mock/main\n</environment>"
+            )
+        );
+    }
+
+    #[test]
     fn a_blank_persona_leaves_the_environment_block_alone() {
-        let system = context("mock/main").system("");
+        let system = context("mock/main").system("", "");
         assert!(system.starts_with("<environment>\n"), "{system}");
         assert!(system.ends_with("</environment>"), "{system}");
     }

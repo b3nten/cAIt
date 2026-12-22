@@ -1400,6 +1400,34 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
 }
 
 #[tokio::test]
+async fn computing_without_a_summary_is_not_expandable() {
+    let mut app = fixture();
+    start_chat(&mut app);
+    let event = |kind| ServerEvent::Agent(AgentEvent::new(ThreadId(1), kind));
+    app.receive(event(EventKind::ReasoningRequested));
+    assert!(render(&mut app, 80, 20).contains("… computing"));
+    assert!(app.transcript.visible_toggles(20).next().is_none());
+    app.receive(event(EventKind::Committed {
+        content: Message::assistant("answer").with_usage(Usage {
+            reasoning_tokens: Some(1284),
+            ..Usage::default()
+        }),
+    }));
+    let screen = render(&mut app, 80, 20);
+    assert!(
+        screen.lines().any(|line| line.trim() == "✓ computing"),
+        "{screen}"
+    );
+    assert_eq!(screen.matches("computing").count(), 1);
+    assert!(app.transcript.visible_toggles(20).next().is_none());
+    app.receive(event(EventKind::ReasoningRequested));
+    app.receive(event(EventKind::Committed {
+        content: Message::assistant("no reasoning"),
+    }));
+    assert_eq!(render(&mut app, 80, 20).matches("computing").count(), 1);
+}
+
+#[tokio::test]
 async fn reasoning_scrolls_inside_chat_and_stays_open_on_commit() {
     use MouseEventKind::{ScrollDown, ScrollUp};
     use cait_core::{Part, Role};
@@ -1412,12 +1440,13 @@ async fn reasoning_scrolls_inside_chat_and_stays_open_on_commit() {
         .map(|number| format!("step {number:02}"))
         .collect::<Vec<_>>()
         .join("\n");
+    app.receive(event(EventKind::ReasoningRequested));
     app.receive(event(EventKind::Delta {
         delta: Delta::reasoning(&text),
     }));
     let screen = render(&mut app, 64, 24);
     assert!(!screen.contains("step"));
-    app.handle(click(&screen, "… computing")).await.unwrap();
+    app.handle(click(&screen, "… computing ▸")).await.unwrap();
     let screen = render(&mut app, 64, 24);
     assert_eq!(screen.matches("step").count(), 10);
     assert!(screen.contains("step 01") && !screen.contains("step 11"));
@@ -1436,7 +1465,7 @@ async fn reasoning_scrolls_inside_chat_and_stays_open_on_commit() {
         ),
     }));
     let screen = render(&mut app, 64, 24);
-    assert_eq!(screen.matches("✓ computing").count(), 1);
+    assert_eq!(screen.matches("✓ computing ▾").count(), 1);
     assert!(screen.contains("step 13") && screen.contains("answer"));
     app.handle(mouse_at(&screen, "step 13", ScrollUp))
         .await
@@ -1451,7 +1480,7 @@ async fn reasoning_scrolls_inside_chat_and_stays_open_on_commit() {
     let screen = render(&mut app, 64, 24);
     app.handle(click(&screen, "step 10")).await.unwrap();
     let screen = render(&mut app, 64, 24);
-    assert!(screen.contains("✓ computing") && !screen.contains("step"));
+    assert!(screen.contains("✓ computing ▸") && !screen.contains("step"));
 }
 
 #[tokio::test]
@@ -1919,7 +1948,7 @@ async fn queued_messages_render_above_the_notice_and_clear_from_a_button() {
         let event = next_event(&mut app).await;
         app.receive(event);
     }
-    enter(&mut app, "second").await;
+    enter(&mut app, "/queue second").await;
     while app.pending.is_empty() {
         let event = next_event(&mut app).await;
         app.receive(event);
@@ -1941,7 +1970,7 @@ async fn queued_messages_render_above_the_notice_and_clear_from_a_button() {
         app.receive(event);
     }
 
-    enter(&mut app, "third").await;
+    enter(&mut app, "/queue third").await;
     while app.pending.is_empty() {
         let event = next_event(&mut app).await;
         app.receive(event);
@@ -1956,6 +1985,92 @@ async fn queued_messages_render_above_the_notice_and_clear_from_a_button() {
     }
     let screen = render(&mut app, 96, 24);
     assert!(!screen.contains("queued third"), "{screen}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn mid_turn_messages_steer_by_default_and_the_steer_command_still_works() {
+    use cait_core::Role;
+    use cait_core::Script;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let (client, server) = scripted_server(
+        &dir,
+        vec![
+            Script::hanging("partial"),
+            Script::says("steered"),
+            Script::hanging("another partial"),
+            Script::says("steered again"),
+        ],
+    )
+    .await;
+    let workspace = client.create_workspace(project.path()).await.unwrap();
+    let mut app = App::new(client.clone(), fixture().options, workspace);
+    enter(&mut app, "/new").await;
+    enter(&mut app, "first").await;
+    while app.transcript.streaming.is_empty() {
+        let event = next_event(&mut app).await;
+        app.receive(event);
+    }
+    enter(&mut app, "change course").await;
+    let mut user_commits = vec![];
+    loop {
+        let event = next_event(&mut app).await;
+        let mut idle = false;
+        if let ServerEvent::Agent(agent) = &event {
+            match &agent.kind {
+                EventKind::Committed { content } if content.role == Role::User => {
+                    user_commits.push(content.text());
+                }
+                EventKind::Idle { .. } => idle = true,
+                EventKind::Failed { error } => panic!("{error}"),
+                _ => (),
+            }
+        }
+        app.receive(event);
+        if idle {
+            break;
+        }
+    }
+    assert_eq!(user_commits, ["change course"]);
+    let screen = render(&mut app, 96, 24);
+    assert!(
+        screen.contains("change course") && screen.contains("steered"),
+        "{screen}"
+    );
+
+    enter(&mut app, "second").await;
+    while app.transcript.streaming.is_empty() {
+        let event = next_event(&mut app).await;
+        app.receive(event);
+    }
+    enter(&mut app, "/steer change again").await;
+    let mut user_commits = vec![];
+    loop {
+        let event = next_event(&mut app).await;
+        let mut idle = false;
+        if let ServerEvent::Agent(agent) = &event {
+            match &agent.kind {
+                EventKind::Committed { content } if content.role == Role::User => {
+                    user_commits.push(content.text());
+                }
+                EventKind::Idle { .. } => idle = true,
+                EventKind::Failed { error } => panic!("{error}"),
+                _ => (),
+            }
+        }
+        app.receive(event);
+        if idle {
+            break;
+        }
+    }
+    assert_eq!(user_commits, ["change again"]);
+    let screen = render(&mut app, 96, 24);
+    assert!(
+        screen.contains("change again") && screen.contains("steered again"),
+        "{screen}"
+    );
     server.abort();
 }
 

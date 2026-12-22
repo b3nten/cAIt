@@ -1,20 +1,5 @@
-#[cfg(feature = "oauth")]
-mod oauth;
-
-#[cfg(feature = "oauth")]
-pub use oauth::{Tokens, authorize};
-use serde::{Deserialize, Serialize};
 #[cfg(feature = "keychain")]
 use std::io;
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct OAuthConfig {
-    pub client_id: String,
-    pub authorization_url: String,
-    pub token_url: String,
-    pub scopes: Vec<String>,
-}
 
 #[cfg(feature = "keychain")]
 pub struct Keychain(keyring::Entry);

@@ -531,7 +531,6 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cait"
 version = "0.1.0"
 dependencies = [
- "cait-auth",
  "cait-chat",
  "cait-client",
  "cait-core",
@@ -560,16 +559,7 @@ dependencies = [
 name = "cait-auth"
 version = "0.1.0"
 dependencies = [
- "axum",
- "base64 0.23.1",
- "getrandom 0.4.3",
  "keyring",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
- "webbrowser",
 ]
 
 [[package]]
@@ -632,7 +622,6 @@ name = "cait-protocol"
 version = "0.1.0"
 dependencies = [
  "cait-agent",
- "cait-auth",
  "cait-core",
  "hmac",
  "serde",
@@ -657,6 +646,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "cait-agent",
  "cait-auth",
  "cait-client",
@@ -673,9 +663,11 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "webbrowser",
 ]
 
 [[package]]

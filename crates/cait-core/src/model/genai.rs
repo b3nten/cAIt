@@ -41,6 +41,9 @@ pub struct Provider {
     adapter: AdapterKind,
     endpoint: Option<String>,
     key: Option<Key>,
+    name: Option<String>,
+    headers: Vec<(String, String)>,
+    max_tokens: bool,
 }
 
 impl std::fmt::Debug for Provider {
@@ -64,6 +67,9 @@ impl Provider {
             adapter,
             endpoint: None,
             key: Some(Key::FromEnv(key_env.to_string())),
+            name: None,
+            headers: Vec::new(),
+            max_tokens: true,
         }
     }
 
@@ -75,6 +81,18 @@ impl Provider {
     /// OpenAI, keyed by `OPENAI_API_KEY`.
     pub fn openai() -> Self {
         Self::new(AdapterKind::OpenAI, "OPENAI_API_KEY")
+    }
+
+    /// The Codex ChatGPT backend, reached with a subscription OAuth token.
+    pub fn codex() -> Self {
+        Self {
+            adapter: AdapterKind::OpenAIResp,
+            endpoint: Some("https://chatgpt.com/backend-api/codex/".into()),
+            key: None,
+            name: Some("codex".into()),
+            headers: vec![("originator".into(), "cait".into())],
+            max_tokens: false,
+        }
     }
 
     /// OpenRouter, keyed by `OPENROUTER_API_KEY`.
@@ -113,6 +131,12 @@ impl Provider {
         self.key = Some(Key::FromEnv(variable.into()));
         self
     }
+
+    /// Send an extra request header. Values are never shown in `Debug`.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
 }
 
 /// A model reached through `genai`.
@@ -120,12 +144,17 @@ pub struct GenaiModel {
     client: Client,
     model: String,
     spec: ModelSpec,
+    headers: Vec<(String, String)>,
+    max_tokens: bool,
 }
 
 impl GenaiModel {
     pub fn new(provider: Provider, model: impl Into<String>) -> Result<Self> {
         let model = model.into();
-        let provider_name = provider.adapter.as_lower_str().to_string();
+        let provider_name = provider
+            .name
+            .clone()
+            .unwrap_or_else(|| provider.adapter.as_lower_str().to_string());
         let config = ProviderConfig {
             endpoint: provider.endpoint.map(Endpoint::from_owned),
             auth: provider.key.map(|key| match key {
@@ -142,6 +171,8 @@ impl GenaiModel {
             client,
             spec: ModelSpec::new(model.clone(), provider_name),
             model,
+            headers: provider.headers,
+            max_tokens: provider.max_tokens,
         })
     }
 
@@ -182,7 +213,11 @@ impl GenaiModel {
         let sampling: &Sampling = &request.sampling;
         let mut options = ChatOptions {
             temperature: sampling.temperature,
-            max_tokens: sampling.max_tokens,
+            max_tokens: if self.max_tokens {
+                sampling.max_tokens
+            } else {
+                None
+            },
             top_p: sampling.top_p,
             stop_sequences: sampling.stop.clone(),
             ..ChatOptions::default()
@@ -199,12 +234,18 @@ impl GenaiModel {
         options.capture_content = Some(true);
         options.capture_reasoning_content = Some(true);
         options.capture_tool_calls = Some(true);
+        if !self.headers.is_empty() {
+            options.extra_headers = Some(self.headers.clone().into());
+        }
         if !request.extra.is_empty() {
-            let extra = request
+            let mut extra = request
                 .extra
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
+                .collect::<serde_json::Map<_, _>>();
+            if !self.max_tokens {
+                extra.remove("max_output_tokens");
+            }
             options.extra_body = Some(serde_json::Value::Object(extra));
         }
         options
@@ -418,7 +459,8 @@ fn to_tool(spec: &ToolSpec) -> Tool {
         tool = tool.with_description(spec.description.clone());
     }
     if spec.schema != serde_json::Value::Null {
-        tool = tool.with_schema(spec.schema.clone());
+        // Responses can otherwise normalize optional tool arguments into required ones.
+        tool = tool.with_schema(spec.schema.clone()).with_strict(false);
     }
     tool
 }
@@ -514,11 +556,160 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_debug_omits_keys_and_custom_endpoints() {
+    fn tool_conversion_preserves_optional_arguments() {
+        let spec = ToolSpec {
+            name: "edit".into(),
+            description: String::new(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "start": {"type": "integer"}},
+                "required": ["path"],
+            }),
+        };
+        let tool = to_tool(&spec);
+        assert_eq!(tool.strict, Some(false));
+        assert_eq!(tool.schema, Some(spec.schema));
+    }
+
+    #[test]
+    fn provider_debug_omits_keys_headers_and_custom_endpoints() {
         let provider = Provider::openai()
             .with_key("private-key")
-            .with_endpoint("private-endpoint");
+            .with_endpoint("private-endpoint")
+            .with_header("chatgpt-account-id", "private-account");
         assert!(!format!("{provider:?}").contains("private"));
+    }
+
+    #[test]
+    fn codex_uses_the_responses_adapter_headers_and_no_max_tokens() {
+        let model = GenaiModel::new(
+            Provider::codex()
+                .with_key("secret-key")
+                .with_header("chatgpt-account-id", "acct-1"),
+            "gpt-5-codex",
+        )
+        .unwrap();
+        assert_eq!(model.spec().provider, "codex");
+        let request = CompletionRequest::user("hello").with_sampling(Sampling {
+            max_tokens: Some(64),
+            ..Sampling::default()
+        });
+        let options = model.chat_options(&request);
+        assert!(options.max_tokens.is_none());
+        let headers = options.extra_headers.unwrap();
+        let headers: std::collections::HashMap<_, _> = headers.into_iter().collect();
+        assert_eq!(headers.get("originator").map(String::as_str), Some("cait"));
+        assert_eq!(
+            headers.get("chatgpt-account-id").map(String::as_str),
+            Some("acct-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_sends_headers_and_responses_payload_to_the_backend() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                data.extend_from_slice(&chunk[..read]);
+                if let Some(position) = data.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break position;
+                }
+            };
+            let head = String::from_utf8_lossy(&data[..header_end]).to_string();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + 4 + length {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                data.extend_from_slice(&chunk[..read]);
+            }
+            let body = String::from_utf8_lossy(&data[header_end + 4..]).to_string();
+            let events = [
+                serde_json::json!({
+                    "type": "response.created",
+                    "response": {"id": "resp_1", "status": "in_progress"}
+                }),
+                serde_json::json!({
+                    "type": "response.output_text.delta",
+                    "content_index": 0,
+                    "delta": "hi",
+                    "output_index": 0
+                }),
+                serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_1",
+                        "status": "completed",
+                        "model": "gpt-5-codex",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg_1",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "hi"}]
+                        }],
+                        "usage": {"input_tokens": 2, "output_tokens": 1}
+                    }
+                }),
+            ];
+            let mut stream = String::new();
+            for event in events {
+                stream.push_str("data: ");
+                stream.push_str(&event.to_string());
+                stream.push_str("\n\n");
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
+                stream.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            (head, body)
+        });
+
+        let model = GenaiModel::new(
+            Provider::codex()
+                .with_endpoint(format!("http://{addr}/backend-api/codex/"))
+                .with_key("secret-key")
+                .with_header("chatgpt-account-id", "acct-1"),
+            "gpt-5-codex",
+        )
+        .unwrap();
+        let answer = model
+            .complete(&CompletionRequest::user("hello"))
+            .await
+            .unwrap();
+        assert_eq!(answer.text(), "hi");
+        let (head, body) = server.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("POST /backend-api/codex/responses HTTP/1.1"));
+        assert!(lower.contains("authorization: bearer secret-key"));
+        assert!(lower.contains("originator: cait"));
+        assert!(lower.contains("chatgpt-account-id: acct-1"));
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["model"], "gpt-5-codex");
+        assert_eq!(json["stream"], true);
+        assert_eq!(json["store"], false);
+        assert!(json.get("max_output_tokens").is_none());
+        assert_eq!(json["input"][0]["content"], "hello");
     }
 
     #[test]

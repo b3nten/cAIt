@@ -622,8 +622,7 @@ async fn provider_validation_never_echoes_a_key() {
         .add_provider(cait_client::ProviderRegistration {
             id: String::new(),
             api_key: Some("do-not-display".into()),
-            oauth: None,
-        })
+            })
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Server(_)));

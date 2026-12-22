@@ -348,27 +348,25 @@ impl App {
         } else {
             "Auto-approve OFF"
         };
-        let reasoning = self.options.reasoning.map(|level| level.to_string());
-        let reserved =
-            approval.width() + 9 + reasoning.as_deref().map_or(0, |level| level.width() + 3);
+        let reasoning = self
+            .options
+            .reasoning
+            .map_or_else(|| "off".to_owned(), |level| level.to_string());
+        let reserved = approval.width() + reasoning.width() + 12;
         let space = (area.width as usize).saturating_sub(reserved);
         let model = clip(
             &self.options.model,
             space.saturating_sub(title.width().min(space / 2)),
         );
         let title = clip(title, space.saturating_sub(model.width()));
-        let mut segments = vec![
-            (title.as_str(), Page::Sessions, gold),
-            (model.as_str(), Page::Model, gold),
-        ];
-        if let Some(reasoning) = &reasoning {
-            segments.push((reasoning.as_str(), Page::Reasoning, dim));
-        }
-        segments.push((approval, Page::AutoApprove, gold));
-        for (text, page, style) in segments {
+        for (text, page) in [
+            (title.as_str(), Page::Sessions),
+            (model.as_str(), Page::Model),
+            (reasoning.as_str(), Page::Reasoning),
+            (approval, Page::AutoApprove),
+        ] {
             button(frame, &mut area, " · ", gold);
-            self.hits
-                .push((button(frame, &mut area, text, style), page));
+            self.hits.push((button(frame, &mut area, text, gold), page));
         }
         let mut area = row(screen, 1);
         let usage = context_label(self.transcript.context, self.options.context_window);
@@ -809,7 +807,7 @@ mod tests {
         };
         assert_eq!(
             line(0).trim_end(),
-            "Cait · Notes · model · Auto-approve OFF"
+            "Cait · Notes · model · off · Auto-approve OFF"
         );
         assert_eq!(line(1).trim_end(), "/project · 49 tokens");
         assert_eq!(line(2).trim_end(), "");
@@ -820,6 +818,10 @@ mod tests {
         assert_eq!(line(10).trim_end(), "");
         assert_eq!(line(11).trim_end(), "›");
         assert_eq!(buffer[(0, 0)].fg, GOLD);
+        for page in [Page::Model, Page::Reasoning] {
+            let (rect, _) = app.hits.iter().find(|(_, p)| *p == page).unwrap();
+            assert_eq!(buffer[(rect.x, rect.y)].fg, GOLD);
+        }
         assert_eq!(buffer[(0, 1)].fg, DIM);
         assert_eq!(buffer[(0, 11)].fg, GOLD);
         assert!(buffer.content().iter().all(|cell| cell.bg == Color::Reset));
@@ -857,7 +859,7 @@ mod tests {
         let screen = rows(&mut app, 60, 12);
         assert_eq!(
             screen[0].trim_end(),
-            "Cait · Notes · model · Auto-approve OFF"
+            "Cait · Notes · model · off · Auto-approve OFF"
         );
         assert_eq!(screen[1].trim_end(), "/project");
         assert!(screen[2].trim().is_empty());

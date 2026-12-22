@@ -80,7 +80,6 @@ async fn an_impostor_on_a_reused_port_never_receives_the_request() {
             .add_provider(ProviderRegistration {
                 id: "provider".into(),
                 api_key: Some("sensitive".into()),
-                oauth: None,
             })
             .await,
         Err(Error::Protocol)
@@ -118,7 +117,6 @@ async fn a_verified_connection_cannot_redirect_a_provider_registration() {
     let registration = ProviderRegistration {
         id: "test".into(),
         api_key: Some("sensitive".into()),
-        oauth: None,
     };
     tokio::select! {
         result = client.add_provider(registration) => assert!(matches!(result, Err(Error::Server(_)))),
