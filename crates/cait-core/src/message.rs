@@ -177,6 +177,9 @@ impl StopReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
+    /// A child report is model input, but not text authored by the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent_report: bool,
     pub parts: Vec<Part>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopReason>,
@@ -190,6 +193,7 @@ impl Message {
     pub fn new(role: Role, parts: Vec<Part>) -> Self {
         Self {
             role,
+            subagent_report: false,
             parts,
             stop: None,
             usage: None,

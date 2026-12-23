@@ -1,22 +1,30 @@
+mod ask;
 mod provider;
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::process::{Child, Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use cait_core::{CompletionRequest, Delta, Model, Reasoning};
-use cait_providers::{ProviderId, ProviderModel};
+use cait_core::Reasoning;
+use cait_providers::ProviderId;
 use clap::{Args, Parser, Subcommand};
-use futures_util::StreamExt;
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Parser)]
-#[command(name = "cait", version, about = "cait CLI")]
+#[command(
+    name = "cait",
+    version,
+    about = "cait CLI",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    /// Chat options when no subcommand is given; `cait` is an alias for `cait chat`.
+    #[command(flatten)]
+    chat: ChatArgs,
 }
 
 #[derive(Subcommand)]
@@ -46,23 +54,16 @@ struct ChatArgs {
 
 #[derive(Args)]
 struct AskArgs {
-    /// What to ask. Words are joined into one prompt.
-    #[arg(required = true, num_args = 1..)]
+    /// What to ask. Words are joined into one prompt; piped stdin is appended
+    /// when present, or becomes the prompt when no words are given.
+    #[arg(num_args = 0..)]
     prompt: Vec<String>,
-    /// Provider: deepseek, openai, codex (server only), mistral, openrouter, fireworks-ai.
-    #[arg(short, long, default_value = "deepseek")]
-    provider: ProviderId,
-    /// Model name, when the provider's default is not the one wanted.
-    #[arg(short, long)]
-    model: Option<String>,
-    /// How hard to think first: off, low, medium, high, max, or a token budget.
-    #[arg(short, long)]
-    reasoning: Option<Reasoning>,
-    #[arg(
-        long,
-        help = "Use the running Cait server instead of local provider credentials"
-    )]
-    server: bool,
+    /// Choose the model and reasoning for future questions.
+    #[arg(long, conflicts_with_all = ["prompt", "unsandboxed"])]
+    configure: bool,
+    /// Request host Bash for this invocation (requires server permission).
+    #[arg(long)]
+    unsandboxed: bool,
 }
 
 #[derive(Args)]
@@ -94,8 +95,8 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    match cli.command {
-        Command::Ask(args) => ask(args),
+    match cli.command.unwrap_or(Command::Chat(cli.chat)) {
+        Command::Ask(args) => ask::run(args),
         Command::Chat(args) => {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 return Err(
@@ -130,9 +131,15 @@ async fn chat(
     client: cait_client::Client,
     args: ChatArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let prefs = client.preferences().await?;
+    let saved = prefs
+        .model
+        .as_ref()
+        .filter(|_| args.provider.is_none() && args.model.is_none());
     let registry = client.providers().await?;
     let provider = args
         .provider
+        .or_else(|| saved.map(|c| c.provider.clone()))
         .or_else(|| {
             registry
                 .iter()
@@ -141,15 +148,21 @@ async fn chat(
         })
         .unwrap_or_else(|| "deepseek".into());
     if args.model.is_none()
+        && saved.is_none()
         && registry
             .iter()
             .any(|p| p.id == provider && p.models.is_empty())
     {
         return Err(format!("no eligible agent models for {provider}; refresh with `cait provider add {provider} --catalog-only` or specify --model").into());
     }
-    let model = select_model(&provider, args.model, &registry);
+    let model = select_model(
+        &provider,
+        args.model.or_else(|| saved.map(|c| c.model.clone())),
+        &registry,
+    );
     let mut options = cait_client::SessionOptions::new(provider, model);
-    options.reasoning = args.reasoning;
+    options.reasoning = args.reasoning.or_else(|| saved.and_then(|c| c.reasoning));
+    options.worker = prefs.worker;
     cait_chat::run(client, options, args.new_session).await
 }
 
@@ -174,68 +187,18 @@ fn select_model(
         .unwrap_or_else(|| default.to_owned())
 }
 
-fn ask(args: AskArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let model: Box<dyn Model> = if args.server {
-        let client = local_client()?;
-        let registry = if args.model.is_none() {
-            runtime.block_on(client.providers())?
-        } else {
-            Vec::new()
-        };
-        let provider = args.provider.id().to_string();
-        let name = select_model(&provider, args.model, &registry);
-        Box::new(client.model(provider, name))
-    } else {
-        if args.provider == ProviderId::Codex {
-            return Err("Codex needs --server and provider add codex".into());
-        }
-        let model_name = select_model(args.provider.id(), args.model, &[]);
-        let provider = args.provider.config();
-        Box::new(ProviderModel::new(provider, model_name)?)
-    };
-    let prompt = args.prompt.join(" ");
-    // `ask` has no tools, no workspace and no history, so its system prompt is
-    // the operator's `ask.md` or cait's own for exactly that kind of answer.
-    let system = cait_server::prompt::ask(&cait_server::server::config_dir()?)?;
-    let mut request = CompletionRequest::user(prompt);
-    if !system.is_empty() {
-        request = request.with_system(system);
+/// Combine command-line words with piped stdin, treating either as optional.
+/// Words win as the instruction and stdin follows as context; without words
+/// the piped text is the whole prompt.
+fn compose_prompt(words: &[String], piped: &str) -> Option<String> {
+    let asked = words.join(" ");
+    let piped = piped.trim_end();
+    match (asked.trim().is_empty(), piped.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(piped.to_owned()),
+        (false, true) => Some(asked),
+        (false, false) => Some(format!("{asked}\n\n{piped}")),
     }
-    if let Some(reasoning) = args.reasoning {
-        request = request.with_reasoning(reasoning);
-    }
-
-    runtime.block_on(async {
-        let mut stream = model.stream(&request).await?;
-        let mut out = std::io::stdout();
-        while let Some(delta) = stream.next().await {
-            match delta? {
-                Delta::Text { text } => {
-                    out.write_all(text.as_bytes())?;
-                    out.flush()?;
-                }
-                Delta::Reasoning { .. } => {}
-                Delta::ToolCallStarted { name, .. } => eprintln!("\n[calls {name}]"),
-                Delta::ToolCallArguments { .. } => {}
-            }
-        }
-        let answer = stream.finish().await?;
-        println!();
-        if let Some(usage) = answer.usage {
-            let thinking = usage
-                .reasoning_tokens
-                .map(|tokens| format!(", {tokens} thinking"))
-                .unwrap_or_default();
-            eprintln!(
-                "{} tokens in, {} out{thinking}",
-                usage.input_tokens, usage.output_tokens
-            );
-        }
-        Ok::<(), Box<dyn std::error::Error>>(())
-    })
 }
 
 /// The model a provider is worth reaching for when the caller does not say.
@@ -346,16 +309,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_completions_are_opt_in() {
-        for (args, remote) in [
-            (vec!["cait", "ask", "hello"], false),
-            (vec!["cait", "ask", "--server", "hello"], true),
-        ] {
-            let Command::Ask(ask) = Cli::try_parse_from(args).unwrap().command else {
-                panic!()
-            };
-            assert_eq!(ask.server, remote);
+    fn ask_accepts_a_prompt_or_piped_text() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            compose_prompt(&words(&["what", "time"]), ""),
+            Some("what time".into())
+        );
+        assert_eq!(
+            compose_prompt(&words(&[]), "a question\n"),
+            Some("a question".into())
+        );
+        assert_eq!(
+            compose_prompt(&words(&["summarize"]), "one\ntwo\n"),
+            Some("summarize\n\none\ntwo".into())
+        );
+        assert_eq!(compose_prompt(&words(&[]), "  \n"), None);
+        assert_eq!(compose_prompt(&[" ".into()], "\n"), None);
+    }
+
+    #[test]
+    fn ask_prompt_is_optional_so_stdin_can_supply_it() {
+        let cli = Cli::try_parse_from(["cait", "ask"]).unwrap();
+        let Some(Command::Ask(ask)) = cli.command else {
+            panic!()
+        };
+        assert!(ask.prompt.is_empty());
+    }
+
+    #[test]
+    fn ask_configuration_conflicts_with_execution() {
+        assert!(Cli::try_parse_from(["cait", "ask", "--configure"]).is_ok());
+        for arg in ["hello", "--unsandboxed"] {
+            assert!(Cli::try_parse_from(["cait", "ask", "--configure", arg]).is_err());
         }
+        assert!(Cli::try_parse_from(["cait", "ask", "--server", "hello"]).is_err());
+    }
+    #[test]
+    fn bare_cait_opens_chat() {
+        let cli = Cli::try_parse_from(["cait"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(matches!(
+            cli.command.unwrap_or(Command::Chat(cli.chat)),
+            Command::Chat(_)
+        ));
+    }
+
+    #[test]
+    fn cait_accepts_chat_flags_without_the_subcommand() {
+        let cli = Cli::try_parse_from(["cait", "-n", "review this", "-m", "example"]).unwrap();
+        let Command::Chat(chat) = cli.command.unwrap_or(Command::Chat(cli.chat)) else {
+            panic!();
+        };
+        assert_eq!(chat.new_session.as_deref(), Some("review this"));
+        assert_eq!(chat.model.as_deref(), Some("example"));
     }
 
     #[test]
@@ -366,7 +372,7 @@ mod tests {
             (vec!["chat", "-n", "review this"], Some("review this")),
         ] {
             let cli = Cli::try_parse_from(std::iter::once("cait").chain(args)).unwrap();
-            let Command::Chat(chat) = cli.command else {
+            let Some(Command::Chat(chat)) = cli.command else {
                 panic!();
             };
             assert_eq!(chat.new_session.as_deref(), expected);
@@ -379,7 +385,7 @@ mod tests {
             "cait", "chat", "-p", "openai", "-m", "example", "-r", "high",
         ])
         .unwrap();
-        let Command::Chat(chat) = cli.command else {
+        let Some(Command::Chat(chat)) = cli.command else {
             panic!()
         };
         assert_eq!(chat.model.as_deref(), Some("example"));
@@ -404,7 +410,7 @@ mod tests {
     fn parses_server_up() {
         let cli = Cli::try_parse_from(["cait", "server", "up"]).unwrap();
         match cli.command {
-            Command::Server(args) => {
+            Some(Command::Server(args)) => {
                 assert!(matches!(args.command, ServerCommand::Up));
             }
             _ => panic!("expected a server command"),
@@ -415,7 +421,7 @@ mod tests {
     fn parses_server_down() {
         let cli = Cli::try_parse_from(["cait", "server", "down"]).unwrap();
         match cli.command {
-            Command::Server(args) => {
+            Some(Command::Server(args)) => {
                 assert!(matches!(args.command, ServerCommand::Down));
             }
             _ => panic!("expected a server command"),
@@ -426,7 +432,7 @@ mod tests {
     fn parses_server_run() {
         let cli = Cli::try_parse_from(["cait", "server", "run"]).unwrap();
         match cli.command {
-            Command::Server(args) => {
+            Some(Command::Server(args)) => {
                 assert!(matches!(args.command, ServerCommand::Run));
             }
             _ => panic!("expected a server command"),

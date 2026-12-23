@@ -74,7 +74,7 @@ impl Socket {
 }
 
 impl Client {
-    pub(crate) async fn session(&self, open: Open) -> Result<Session> {
+    pub(crate) async fn open_session(&self, open: Open) -> Result<Session> {
         let reply = self.request(hyper::Method::GET, LIVE, vec![]).await?;
         let upgrade = hyper::upgrade::on(reply.response)
             .await

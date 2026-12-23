@@ -70,6 +70,9 @@ async fn finish(thread: &mut Session, expected: Option<(&str, bool)>) -> String 
                 | ServerEvent::SessionUpdated(_)
                 | ServerEvent::ThreadUpdated(_)
                 | ServerEvent::Item(_) => {}
+                ServerEvent::WorkerWarning(error) => {
+                    panic!("unexpected subagent warning: {error}")
+                }
             }
         }
         assert!(decision.is_none(), "approval was skipped");

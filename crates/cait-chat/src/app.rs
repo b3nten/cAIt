@@ -5,9 +5,9 @@ use std::{
 
 use cait_client::{
     Approval, CancelScope, Client, Command, CompactionOutcome, CompactionRecord, EventKind,
-    PendingKind, PendingMessage, ProviderId, ProviderInfo, QueueId, ReviewEvent, ServerEvent,
-    Session, SessionInfo, SessionOptions, SettingsChange, StatusReport, ThreadId, ThreadInfo,
-    TurnOutcome, WorkspaceInfo,
+    ModelConfig, PendingKind, PendingMessage, PreferenceChange, ProviderId, ProviderInfo, QueueId,
+    ReviewEvent, ServerEvent, Session, SessionInfo, SessionOptions, SettingsChange, StatusReport,
+    ThreadId, ThreadInfo, TurnOutcome, WorkspaceInfo,
 };
 use cait_core::{Delta, Reasoning};
 use crossterm::event::{
@@ -76,12 +76,21 @@ pub struct App {
     pub review_max: usize,
     pub started: Option<Instant>,
     pub compacting: bool,
+    pub running_subagents: usize,
+    pub instances: Vec<cait_client::SubagentInstance>,
+    defaults: SessionOptions,
+    pub subagent_command: String,
+    pub instance_scroll: usize,
+    pub waiting_for_subagents: bool,
     pending_settings: usize,
     pub hits: Vec<(Rect, Page)>,
     pub rows: Vec<(u16, usize)>,
     pub menu_area: Rect,
     pub page_height: usize,
     pub quit: bool,
+    /// Standalone pickers return the chosen model instead of applying it.
+    pub(crate) pick_only: bool,
+    pub(crate) picked: Option<ModelConfig>,
 }
 
 impl App {
@@ -89,6 +98,7 @@ impl App {
         Self {
             client,
             registration: None,
+            defaults: options.clone(),
             options,
             workspace,
             live: None,
@@ -122,12 +132,19 @@ impl App {
             review_max: 0,
             started: None,
             compacting: false,
+            running_subagents: 0,
+            instances: vec![],
+            subagent_command: String::new(),
+            instance_scroll: 0,
+            waiting_for_subagents: false,
             pending_settings: 0,
             hits: vec![],
             rows: vec![],
             menu_area: Rect::default(),
             page_height: 1,
             quit: false,
+            pick_only: false,
+            picked: None,
         }
     }
 
@@ -299,6 +316,9 @@ impl App {
     pub fn disconnected(&mut self, error: String) {
         self.live = None;
         self.started = None;
+        self.instances.clear();
+        self.running_subagents = 0;
+        self.waiting_for_subagents = false;
         self.compacting = false;
         self.pending_settings = 0;
         self.pending.clear();
@@ -327,6 +347,10 @@ impl App {
     pub fn receive(&mut self, event: ServerEvent) {
         let kind = match event {
             ServerEvent::Agent(event) => event.kind,
+            ServerEvent::WorkerWarning(message) => {
+                self.error(message);
+                return;
+            }
             ServerEvent::Item(item) => {
                 self.transcript.apply_item(item);
                 return;
@@ -407,7 +431,29 @@ impl App {
                 self.cancel_armed = false;
                 self.transcript.clear_stream();
             }
+            EventKind::SubagentActivity {
+                running,
+                waiting,
+                mut instances,
+            } => {
+                instances.sort_by_key(|i| !i.running);
+                // A status change can reorder rows; don't redirect Ctrl-X to
+                // a different worker while the user is looking at the list.
+                if self.menus.last().is_some_and(|m| m.workers)
+                    && let Some(selected) = self.instances.get(self.instance_scroll)
+                {
+                    self.instance_scroll = instances
+                        .iter()
+                        .position(|i| i.id == selected.id)
+                        .unwrap_or_default();
+                }
+                self.instances = instances;
+                self.running_subagents = running;
+                self.waiting_for_subagents = waiting;
+            }
             EventKind::TurnFinished { outcome, .. } => {
+                self.running_subagents = 0;
+                self.waiting_for_subagents = false;
                 self.retryable = outcome != TurnOutcome::Completed;
                 let label = match outcome {
                     TurnOutcome::Completed => None,
@@ -471,7 +517,7 @@ impl App {
                 if previous_reasoning != reasoning {
                     changes.push(match reasoning {
                         Some(level) => format!("Reasoning: {level}"),
-                        None => "Reasoning: off".into(),
+                        None => "Reasoning: provider default".into(),
                     });
                 }
                 let waiting = matches!(
@@ -551,6 +597,7 @@ impl App {
         if std::mem::take(&mut self.next_auto_approve) {
             session = self.client.set_auto_approve(session.id, true).await?;
         }
+        self.options = self.defaults.clone();
         self.change_chat(Some(session), None);
         Ok(())
     }
@@ -768,20 +815,6 @@ impl App {
         self.registration = None;
     }
 
-    pub(crate) async fn set_model(
-        &mut self,
-        provider: Option<String>,
-        model: String,
-    ) -> Result<()> {
-        let provider = provider.unwrap_or_else(|| self.options.provider.clone());
-        self.client.validate_model(&provider, &model).await?;
-        self.settings(Some((provider, model)), None).await
-    }
-
-    pub(crate) async fn set_reasoning(&mut self, level: Reasoning) -> Result<()> {
-        self.settings(None, Some(level)).await
-    }
-
     pub(crate) async fn rename(&mut self, title: String) -> Result<()> {
         let id = self.session.as_ref().ok_or("Enter a session first")?.id;
         if let Some(thread) = self.thread {
@@ -868,18 +901,81 @@ impl App {
         Ok(())
     }
 
-    async fn settings(
+    pub(crate) async fn apply_worker(&mut self, worker: Option<ModelConfig>) -> Result<()> {
+        if self.on_list() {
+            self.client
+                .update_preferences(PreferenceChange::Worker(worker.clone()))
+                .await?;
+            self.defaults.worker = worker.clone();
+        } else if let Some(id) = self.thread {
+            let info = self.client.set_worker(id, worker.clone()).await?;
+            self.update_thread(info);
+        } else if let Some(config) = &worker {
+            self.client
+                .validate_model(&config.provider, &config.model)
+                .await?;
+        }
+        self.options.worker = worker;
+        Ok(())
+    }
+
+    pub(crate) async fn select_id(
         &mut self,
-        model: Option<(String, String)>,
-        reasoning: Option<Reasoning>,
+        worker: bool,
+        provider: Option<String>,
+        model: String,
     ) -> Result<()> {
-        if let Some(live) = &mut self.live {
-            let settings = match model {
-                Some((provider, model)) => SettingsChange::model(format!("{provider}:{model}")),
-                None => SettingsChange {
-                    model: None,
-                    reasoning,
-                },
+        let current = if worker {
+            self.options.worker.clone()
+        } else {
+            Some(self.options.main_model())
+        };
+        let provider = provider.unwrap_or_else(|| {
+            current
+                .as_ref()
+                .map_or_else(|| self.options.provider.clone(), |c| c.provider.clone())
+        });
+        let mut config = ModelConfig {
+            provider,
+            model,
+            reasoning: None,
+        };
+        if let Some(c) = current.as_ref().filter(|c| c.same_model(&config)) {
+            config.reasoning = c.reasoning;
+        } else if let Some(favourite) = self
+            .client
+            .preferences()
+            .await?
+            .favourites
+            .iter()
+            .find(|m| m.same_model(&config))
+        {
+            config.reasoning = favourite.reasoning;
+        }
+        self.apply_model(worker, config).await
+    }
+
+    async fn apply_model(&mut self, worker: bool, config: ModelConfig) -> Result<()> {
+        if self.pick_only {
+            self.picked = Some(config);
+            return Ok(());
+        }
+        if worker {
+            return self.apply_worker(Some(config)).await;
+        }
+        if self.on_list() {
+            self.client
+                .update_preferences(PreferenceChange::Model(config.clone()))
+                .await?;
+            self.defaults.set_main_model(config.clone());
+            self.options.set_main_model(config);
+        } else if let Some(live) = &mut self.live {
+            self.client
+                .validate_model(&config.provider, &config.model)
+                .await?;
+            let settings = SettingsChange {
+                model: Some(format!("{}:{}", config.provider, config.model)),
+                reasoning: config.reasoning,
             };
             live.send(Command::Configure { settings }).await?;
             self.pending_settings = self.pending_settings.saturating_add(1);
@@ -889,14 +985,10 @@ impl App {
         } else if self.thread.is_some() {
             return Err("Use /reconnect before changing thread settings".into());
         } else {
-            if let Some((provider, model)) = model {
-                self.options.provider = provider;
-                self.options.model = model;
-                self.options.context_window = None;
-            }
-            if reasoning.is_some() {
-                self.options.reasoning = reasoning;
-            }
+            self.client
+                .validate_model(&config.provider, &config.model)
+                .await?;
+            self.options.set_main_model(config);
         }
         Ok(())
     }
@@ -920,6 +1012,9 @@ impl App {
         self.deleting = None;
         self.status = None;
         self.started = None;
+        self.instances.clear();
+        self.running_subagents = 0;
+        self.waiting_for_subagents = false;
         self.compacting = false;
         self.pending_settings = 0;
         self.pending.clear();
@@ -948,6 +1043,7 @@ impl App {
             .unwrap_or_default();
         self.sessions = sessions;
         self.workspace = active;
+        self.options = self.defaults.clone();
         self.change_chat(None, None);
         Ok(())
     }
@@ -974,6 +1070,9 @@ impl App {
         let Some(session) = self.session.as_mut().filter(|s| s.id == thread.session_id) else {
             return;
         };
+        if self.thread == Some(thread.id) {
+            self.options.worker.clone_from(&thread.options.worker);
+        }
         if session.main_thread_id == Some(thread.id) {
             session.title.clone_from(&thread.title);
         }
@@ -1098,6 +1197,11 @@ impl App {
             }
             Page::Sessions => self.show_sessions().await?,
             Page::Threads => self.threads().await?,
+            Page::Workers => {
+                self.subagent_command.clear();
+                self.instance_scroll = 0;
+                self.menus.push(Menu::workers());
+            }
             Page::Fork => {
                 let id = self.thread.ok_or("Open a thread first")?;
                 let fork = self.client.fork_thread(id).await?;
@@ -1110,96 +1214,35 @@ impl App {
                     self.note(format!("Fork of #{id} · /threads to switch back"));
                 }
             }
-            Page::Model => {
-                let mut choices = vec![];
-                for p in self.client.providers().await? {
-                    for model in p.models {
-                        choices.push(Choice::new(
-                            model.clone(),
-                            p.details
-                                .get(&model)
-                                .map(|d| format!("{} · {}", p.id, d.hint()))
-                                .unwrap_or_else(|| p.id.clone()),
-                            Action::Model(p.id.clone(), model),
-                        ));
-                    }
-                }
-                choices.sort_by(|a, b| {
-                    fn provider(choice: &Choice) -> &str {
-                        match &choice.action {
-                            Action::Model(id, _) => id,
-                            _ => "",
-                        }
-                    }
-                    let rank = |item: &Choice| {
-                        (
-                            provider(item) != self.options.provider,
-                            item.label != self.options.model,
-                        )
-                    };
-                    rank(a)
-                        .cmp(&rank(b))
-                        .then_with(|| provider(a).cmp(provider(b)))
-                        .then_with(|| a.label.cmp(&b.label))
-                });
-                choices.push(Choice::new(
-                    "+ Enter a model ID",
-                    "provider:model",
-                    Action::Prompt(Prompt::Model),
+            Page::Model | Page::Worker => {
+                let providers = self.client.providers().await?;
+                let prefs = self.client.preferences().await?;
+                self.menus.push(crate::models::picker(
+                    page == Page::Worker,
+                    &self.options,
+                    providers,
+                    prefs.favourites,
                 ));
-                let title = if choices.len() == 1 {
-                    "No registered models · cait provider add"
-                } else {
-                    "Models  /  All providers"
-                };
-                self.menus.push(Menu::new(title, choices));
-            }
-            Page::Reasoning => {
-                // Metadata is optional: the local draft controls must work while disconnected.
-                let catalog = self.client.providers().await.unwrap_or_default();
-                let details = catalog
-                    .iter()
-                    .find(|p| p.id == self.options.provider)
-                    .and_then(|p| p.details.get(&self.options.model));
-                let available = |level| details.is_none_or(|info| info.allows(level));
-                let mut choices = vec![];
-                for level in [
-                    Reasoning::Off,
-                    Reasoning::Low,
-                    Reasoning::Medium,
-                    Reasoning::High,
-                    Reasoning::Max,
-                ] {
-                    if !available(level) {
-                        continue;
-                    }
-                    let current = if self.options.reasoning == Some(level) {
-                        "current"
-                    } else {
-                        ""
-                    };
-                    choices.push(Choice::new(
-                        level.to_string(),
-                        current,
-                        Action::Reasoning(level),
-                    ));
-                }
-                if available(Reasoning::Budget(1)) {
-                    choices.push(Choice::new(
-                        "Custom budget",
-                        "tokens",
-                        Action::Prompt(Prompt::Budget),
-                    ));
-                }
-                if choices.is_empty() {
-                    self.note("No adjustable reasoning levels for this model");
-                    return Ok(());
-                }
-                self.menus.push(Menu::fixed("Reasoning", choices));
             }
             Page::AutoApprove => {
                 let enabled = !self.auto_approve();
                 self.set_auto_approve(enabled).await?;
+            }
+            Page::Theme => {
+                let current = crate::theme::current();
+                let choices = crate::theme::Theme::ALL
+                    .into_iter()
+                    .map(|theme| {
+                        let hint = if theme == current { "current" } else { "" };
+                        Choice::new(theme.name(), hint, Action::Theme(theme))
+                    })
+                    .collect();
+                let mut menu = Menu::new("Theme", choices);
+                menu.selected = crate::theme::Theme::ALL
+                    .iter()
+                    .position(|theme| *theme == current)
+                    .unwrap_or_default();
+                self.menus.push(menu);
             }
             Page::Status => {
                 let id = self.thread.ok_or("Open a thread first")?;
@@ -1289,8 +1332,27 @@ impl App {
                 return Ok(());
             }
             Action::AddProvider(id) => self.add_provider(id, false),
-            Action::Model(provider, model) => self.settings(Some((provider, model)), None).await?,
-            Action::Reasoning(level) => self.settings(None, Some(level)).await?,
+            Action::Theme(theme) => {
+                crate::theme::select(theme)
+                    .map_err(|error| format!("Could not save theme: {error}"))?;
+                self.transcript.invalidate_theme();
+                self.note(format!("Theme: {}", theme.name()));
+            }
+            Action::WorkerOff => self.apply_worker(None).await?,
+            Action::Model(ref provider, ref model) => {
+                let config = menu
+                    .picker
+                    .as_ref()
+                    .and_then(|p| p.entry(&action))
+                    .map(|e| e.config.clone())
+                    .unwrap_or_else(|| ModelConfig {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        reasoning: None,
+                    });
+                self.apply_model(menu.picker.as_ref().is_some_and(|p| p.worker), config)
+                    .await?;
+            }
             Action::DropQueue(id) => self.drop_pending(id).await?,
         }
         self.menus.clear();
@@ -1313,14 +1375,27 @@ impl App {
                     .ok()
                     .filter(|n| *n > 0)
                     .ok_or("Enter a positive token count")?;
-                self.settings(None, Some(Reasoning::Budget(tokens))).await
+                let menu = self.menus.last().ok_or("Select a model first")?;
+                let picker = menu.picker.as_ref().ok_or("Select a model first")?;
+                let mut config = picker
+                    .entry(&menu.choice().ok_or("Select a model first")?)
+                    .ok_or("Select a model first")?
+                    .config
+                    .clone();
+                config.reasoning = Some(Reasoning::Budget(tokens));
+                self.apply_model(picker.worker, config).await
             }
             Prompt::Model => {
                 let (provider, model) = value
                     .split_once(':')
                     .filter(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty())
                     .ok_or("Use provider:model, for example openai:gpt-4o-mini")?;
-                self.settings(Some((provider.trim().into(), model.trim().into())), None)
+                let worker = self
+                    .menus
+                    .last()
+                    .and_then(|m| m.picker.as_ref())
+                    .is_some_and(|p| p.worker);
+                self.select_id(worker, Some(provider.trim().into()), model.trim().into())
                     .await
             }
         }
@@ -1383,6 +1458,24 @@ impl App {
     }
 
     async fn mouse(&mut self, event: MouseEvent) -> Result<()> {
+        if self.approvals.is_empty() && self.menus.last().is_some_and(|m| m.workers) {
+            match event.kind {
+                MouseEventKind::ScrollUp => {
+                    self.instance_scroll = self.instance_scroll.saturating_sub(1)
+                }
+                MouseEventKind::ScrollDown => {
+                    self.instance_scroll =
+                        (self.instance_scroll + 1).min(self.instances.len().saturating_sub(1))
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some((_, i)) = self.rows.iter().find(|(row, _)| *row == event.row) {
+                        self.instance_scroll = *i;
+                    }
+                }
+                _ => (),
+            }
+            return Ok(());
+        }
         let point = (event.column, event.row).into();
         if self.deleting.is_some() {
             if self.deletion_shown
@@ -1536,6 +1629,40 @@ impl App {
             }
             return Ok(());
         }
+        if self.approvals.is_empty() && self.menus.last().is_some_and(|m| m.workers) {
+            self.notice = None;
+            match key.code {
+                KeyCode::Esc => {
+                    self.menus.pop();
+                }
+                KeyCode::Enter if self.subagent_command == "/back" => {
+                    self.menus.pop();
+                }
+                KeyCode::Char('x') if ctrl && key.kind == KeyEventKind::Press => {
+                    if let (Some(thread), Some(child)) =
+                        (self.thread, self.instances.get(self.instance_scroll))
+                    {
+                        self.client.stop_worker(thread, &child.id).await?;
+                    }
+                }
+                KeyCode::Up | KeyCode::PageUp => {
+                    self.instance_scroll = self.instance_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::PageDown => {
+                    self.instance_scroll =
+                        (self.instance_scroll + 1).min(self.instances.len().saturating_sub(1))
+                }
+                KeyCode::Char(c) if !ctrl && self.subagent_command.len() < 16 => {
+                    self.subagent_command.push(c)
+                }
+                KeyCode::Backspace => {
+                    self.subagent_command.pop();
+                }
+                KeyCode::Enter => self.subagent_command.clear(),
+                _ => (),
+            }
+            return Ok(());
+        }
         if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             let amount = self.page_height.max(1) as isize;
             self.scroll(if key.code == KeyCode::PageUp {
@@ -1627,6 +1754,33 @@ impl App {
                         self.session = Some(self.client.promote_thread(id).await?);
                         self.refresh_thread_menu();
                         self.note(format!("Thread #{id} is now main"));
+                    }
+                }
+                KeyCode::Left | KeyCode::Right if menu.picker.is_some() && plain => {
+                    if let Some(action) = menu.choice()
+                        && let Some(entry) = menu.picker.as_mut().unwrap().entry_mut(&action)
+                    {
+                        entry.step(if key.code == KeyCode::Left { -1 } else { 1 });
+                    }
+                }
+                KeyCode::Char('b' | 'f')
+                    if menu.picker.is_some() && ctrl && key.kind == KeyEventKind::Press =>
+                {
+                    let Some(action) = menu.choice() else {
+                        return Ok(());
+                    };
+                    let picker = menu.picker.as_mut().unwrap();
+                    let Some(entry) = picker.entry(&action) else {
+                        return Ok(());
+                    };
+                    if key.code == KeyCode::Char('b') {
+                        if !entry.budget {
+                            return Err("Model does not support a reasoning budget".into());
+                        }
+                        self.prompt = Some((Prompt::Budget, Input::default()));
+                    } else {
+                        let prefs = self.client.update_preferences(entry.change()).await?;
+                        picker.update(&prefs.favourites);
                     }
                 }
                 KeyCode::Delete if menu.is_queue() && plain && key.kind == KeyEventKind::Press => {

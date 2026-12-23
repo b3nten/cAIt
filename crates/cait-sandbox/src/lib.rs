@@ -22,6 +22,7 @@ pub struct Sandbox {
     root: PathBuf,
     directory: Arc<File>,
     access: Access,
+    read_only: bool,
 }
 
 /// Host resources made visible read-only inside the sandbox. Credentials and
@@ -67,6 +68,7 @@ impl Sandbox {
                 root,
                 directory: Arc::new(directory),
                 access: Access::discover(),
+                read_only: false,
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -78,6 +80,13 @@ impl Sandbox {
 
     pub fn root_metadata(&self) -> io::Result<fs::Metadata> {
         self.directory.metadata()
+    }
+
+    /// Make the workspace read-only inside the sandbox while keeping scratch
+    /// space (`HOME`, `TMPDIR`, `CARGO_HOME`) writable.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Expose additional host directories read-only inside the sandbox. Each

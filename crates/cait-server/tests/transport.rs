@@ -1,5 +1,11 @@
-use cait_client::{Client, Command, Error, EventKind, IdleReason, Session, SessionOptions};
-use cait_core::{CompletionRequest, Delta, Message, Model, Reasoning, Script, ScriptedModel};
+use cait_client::{
+    Client, Command, Error, EventKind, IdleReason, ModelConfig, Session, SessionOptions,
+    TurnRequest, TurnTool, WorkspaceConfig,
+};
+use cait_core::{
+    CompletionRequest, Delta, Message, Model, Reasoning, Script, ScriptedModel, ToolCall,
+    ToolStatus, Usage,
+};
 use cait_server::{Config, Server, config::TitleModel};
 use futures_util::StreamExt;
 use std::{path::Path, sync::Arc, time::Duration};
@@ -46,6 +52,44 @@ async fn completion_preserves_request_stream_and_authoritative_message() {
     assert_eq!(stream.finish().await.unwrap(), Message::assistant("final"));
     assert_eq!(model.requests(), vec![request.clone()]);
     assert!(remote.complete(&request).await.is_err());
+    task.abort();
+}
+
+#[tokio::test]
+async fn all_three_entry_points_accept_the_same_model_preference() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![
+        Script::says("first"),
+        Script::says("second"),
+    ]));
+    let (client, task) = start(dir.path(), model.clone()).await;
+    let config = ModelConfig::new("scripted", "scripted").with_reasoning(Reasoning::Low);
+    let completion = cait_client::Completion::new(config.clone(), CompletionRequest::user("one"));
+    let answer = client
+        .completion(completion)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(answer.text(), "first");
+    let turn = TurnRequest::new(config.clone(), Message::user("two"));
+    let result = client.turn(turn).await.unwrap().finish().await.unwrap();
+    assert_eq!(result.answer.text(), "second");
+    assert!(
+        model
+            .requests()
+            .iter()
+            .all(|r| r.reasoning == config.reasoning)
+    );
+    assert!(client.list().await.unwrap().is_empty());
+    let session = client.session(config.clone()).await.unwrap();
+    assert_eq!(session.snapshot().options.main_model(), config);
+    let explicit = cait_client::Completion::new(
+        config,
+        CompletionRequest::user("three").with_reasoning(Reasoning::Off),
+    );
+    assert_eq!(explicit.request.reasoning, Some(Reasoning::Off));
     task.abort();
 }
 
@@ -691,5 +735,348 @@ async fn dropping_a_completion_cancels_an_upstream_waiting_for_its_first_token()
     })
     .await
     .unwrap();
+    task.abort();
+}
+
+fn ephemeral_request(prompt: &str) -> TurnRequest {
+    TurnRequest::new(
+        ModelConfig {
+            provider: "scripted".into(),
+            model: "scripted".into(),
+            reasoning: None,
+        },
+        Message::user(prompt),
+    )
+}
+
+fn with_usage(mut script: Script, usage: Usage) -> Script {
+    script.message = script.message.map(|message| message.with_usage(usage));
+    script
+}
+
+#[tokio::test]
+async fn turn_runs_a_real_read_tool_loop_with_history_and_aggregated_usage() {
+    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("notes.txt"),
+        "the secret word is orchid\n",
+    )
+    .unwrap();
+    let history = vec![
+        Message::user("earlier question"),
+        Message::assistant("earlier answer").with_usage(Usage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            cached_input_tokens: Some(900),
+            reasoning_tokens: Some(400),
+        }),
+    ];
+    let first_usage = Usage {
+        input_tokens: 10,
+        output_tokens: 2,
+        cached_input_tokens: Some(4),
+        reasoning_tokens: Some(1),
+    };
+    let final_usage = Usage {
+        input_tokens: 20,
+        output_tokens: 5,
+        cached_input_tokens: Some(6),
+        reasoning_tokens: None,
+    };
+    let call = ToolCall::new("read-1", "read", serde_json::json!({"path": "notes.txt"}));
+    let model = Arc::new(ScriptedModel::new(vec![
+        with_usage(Script::calls(vec![call.clone()]), first_usage),
+        with_usage(Script::says("The secret word is orchid"), final_usage),
+    ]));
+    let (client, task) = start(config.path(), model.clone()).await;
+    let input = Message::user("What is in notes.txt?");
+    let mut request = ephemeral_request("unused");
+    request.input = input.clone();
+    request.system = Some("Use the workspace tools".into());
+    request.history = history.clone();
+    request.tools = vec![TurnTool::Read];
+    request.workspace = Some(WorkspaceConfig::read_only(workspace.path()));
+    request.limits.max_rounds = Some(4);
+    request.limits.timeout_seconds = Some(10);
+
+    let mut stream = client.turn(request).await.unwrap();
+    let mut events = Vec::new();
+    timeout(Duration::from_secs(10), async {
+        while let Some(item) = stream.next().await {
+            events.push(item.unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    let result = stream.finish().await.unwrap();
+
+    let committed: Vec<Message> = events
+        .iter()
+        .filter_map(|event| match event {
+            EventKind::Committed { content } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(committed, result.messages);
+    assert_eq!(
+        result.messages.len(),
+        4,
+        "only the input and this turn's messages are returned, not prior history"
+    );
+    assert_eq!(committed[0], input);
+    assert_eq!(committed[1].tool_calls().next().unwrap(), &call);
+    let tool_result = committed[2].tool_results().next().expect("tool answer");
+    assert_eq!(tool_result.id, "read-1");
+    assert_eq!(tool_result.status, ToolStatus::Ok);
+    assert!(
+        tool_result.text().contains("the secret word is orchid"),
+        "{}",
+        tool_result.text()
+    );
+    assert_eq!(committed[3].text(), "The secret word is orchid");
+    assert_eq!(result.answer.text(), "The secret word is orchid");
+    assert_eq!(result.answer.usage, Some(final_usage));
+
+    assert!(events.iter().any(
+        |event| matches!(event, EventKind::ToolRequested { call: requested } if requested == &call)
+    ));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EventKind::ToolFinished(result)
+            if result.id == "read-1"
+                && result.status == ToolStatus::Ok
+                && result.text().contains("orchid")
+    )));
+
+    // Only the assistant messages produced by this turn contribute, including
+    // both the tool-calling round and the final answer.
+    assert_eq!(
+        result.usage,
+        Usage {
+            input_tokens: 30,
+            output_tokens: 7,
+            cached_input_tokens: Some(10),
+            reasoning_tokens: Some(1),
+        }
+    );
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0];
+    assert_eq!(first.system.as_deref(), Some("Use the workspace tools"));
+    assert_eq!(
+        first
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+    assert_eq!(first.messages.len(), history.len() + 1);
+    for (index, expected) in history.iter().enumerate() {
+        assert_eq!(first.messages[index].as_ref(), expected);
+    }
+    assert_eq!(first.messages.last().unwrap().as_ref(), &input);
+    let second = &requests[1];
+    assert_eq!(second.messages.len(), history.len() + 3);
+    assert_eq!(second.messages.last().unwrap().as_ref(), &committed[2]);
+    assert!(
+        second
+            .messages
+            .last()
+            .unwrap()
+            .tool_results()
+            .next()
+            .unwrap()
+            .text()
+            .contains("orchid")
+    );
+
+    assert!(client.list().await.unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn turns_are_ephemeral_and_are_not_persisted_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![Script::says("ephemeral")]));
+    let (client, task) = start(dir.path(), model).await;
+    let mut request = ephemeral_request("remember this");
+    request.history = vec![
+        Message::user("earlier"),
+        Message::assistant("earlier answer"),
+    ];
+    let result = timeout(Duration::from_secs(5), async {
+        client.turn(request).await.unwrap().finish().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.answer.text(), "ephemeral");
+    assert_eq!(result.messages.len(), 2);
+    assert!(client.list().await.unwrap().is_empty());
+    assert!(client.sessions(1).await.unwrap().is_empty());
+    assert!(
+        client
+            .workspaces()
+            .await
+            .unwrap()
+            .iter()
+            .all(|workspace| workspace.directory.is_none())
+    );
+    task.abort();
+    let _ = task.await;
+
+    let (client, task) = start(dir.path(), Arc::new(ScriptedModel::new(vec![]))).await;
+    assert!(client.list().await.unwrap().is_empty());
+    assert!(client.sessions(1).await.unwrap().is_empty());
+    assert!(
+        client
+            .workspaces()
+            .await
+            .unwrap()
+            .iter()
+            .all(|workspace| workspace.directory.is_none())
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn dropping_a_turn_stream_cancels_the_upstream_model_wait() {
+    struct Waiting {
+        spec: cait_core::ModelSpec,
+        started: tokio::sync::Notify,
+        active: Arc<tokio::sync::Mutex<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for Waiting {
+        fn spec(&self) -> &cait_core::ModelSpec {
+            &self.spec
+        }
+
+        async fn stream(
+            &self,
+            _: &CompletionRequest,
+        ) -> cait_core::Result<cait_core::CompletionStream> {
+            let _active = self.active.lock().await;
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let config = tempfile::tempdir().unwrap();
+    let model = Arc::new(Waiting {
+        spec: cait_core::ModelSpec::new("waiting", "test"),
+        started: tokio::sync::Notify::new(),
+        active: Arc::default(),
+    });
+    let provider = model.clone();
+    let listener = Server::load_or_init_in(config.path())
+        .unwrap()
+        .with_resolver(move |_, _| Ok(provider.clone()))
+        .bind()
+        .await
+        .unwrap();
+    let client = Client::new(listener.endpoint().clone());
+    let task = tokio::spawn(listener.serve());
+    timeout(Duration::from_secs(5), async {
+        let mut request = ephemeral_request("hi");
+        request.model.provider = "test".into();
+        request.model.model = "waiting".into();
+        let stream = client.turn(request).await.unwrap();
+        model.started.notified().await;
+        assert!(model.active.try_lock().is_err());
+        drop(stream);
+        // Reacquiring the lock proves the server dropped the in-flight model
+        // future when the response stream was disconnected.
+        drop(model.active.lock().await);
+    })
+    .await
+    .unwrap();
+    assert!(client.list().await.unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn turn_validation_errors_are_returned_without_starting_a_completion() {
+    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![]));
+    let (client, task) = start(config.path(), model.clone()).await;
+
+    assert!(matches!(
+        client.turn(ephemeral_request("")).await,
+        Err(Error::Server(message)) if message.contains("nonempty user message")
+    ));
+    let mut request = ephemeral_request("hi");
+    request.input = Message::assistant("hi");
+    assert!(matches!(
+        client.turn(request).await,
+        Err(Error::Server(message)) if message.contains("user message")
+    ));
+    let mut request = ephemeral_request("hi");
+    request.limits.max_rounds = Some(0);
+    assert!(matches!(
+        client.turn(request).await,
+        Err(Error::Server(message)) if message.contains("1..=1024")
+    ));
+    let mut request = ephemeral_request("hi");
+    request.limits.timeout_seconds = Some(601);
+    assert!(matches!(
+        client.turn(request).await,
+        Err(Error::Server(message)) if message.contains("1..=600")
+    ));
+    let mut request = ephemeral_request("hi");
+    request.tools = vec![TurnTool::Read];
+    assert!(matches!(
+        client.turn(request).await,
+        Err(Error::Server(message)) if message.contains("require a workspace")
+    ));
+    let mut request = ephemeral_request("hi");
+    request.tools = vec![TurnTool::Write];
+    request.workspace = Some(WorkspaceConfig::read_only(workspace.path()));
+    assert!(matches!(
+        client.turn(request).await,
+        Err(Error::Server(message)) if message.contains("writable workspace sandbox")
+    ));
+
+    assert!(model.requests().is_empty());
+    assert!(client.list().await.unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn turn_stream_reports_model_and_broken_history_errors() {
+    let config = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![]));
+    let (client, task) = start(config.path(), model.clone()).await;
+
+    let stream = client.turn(ephemeral_request("hi")).await.unwrap();
+    let error = stream.finish().await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Server(message) if message.contains("no answer left")),
+        "{error:?}"
+    );
+    assert_eq!(model.requests().len(), 1);
+
+    let mut request = ephemeral_request("hi");
+    request.history = vec![Message::tool_use(vec![ToolCall::new(
+        "missing",
+        "read",
+        serde_json::json!({"path": "missing.txt"}),
+    )])];
+    let stream = client.turn(request).await.unwrap();
+    let error = stream.finish().await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Server(message) if message.contains("missing") && message.contains("has no answer")),
+        "{error:?}"
+    );
+    assert_eq!(
+        model.requests().len(),
+        1,
+        "broken history is rejected before requesting another completion"
+    );
+    assert!(client.list().await.unwrap().is_empty());
     task.abort();
 }

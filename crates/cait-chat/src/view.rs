@@ -6,24 +6,17 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Block, BorderType, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
     app::{App, Deletion, Notice},
-    menu::Page,
+    menu::{Action, Page},
     transcript::{Context, clip, wrap},
 };
 
-// Morning Sky palette. Body text stays the terminal default so it adapts to
-// light backgrounds; the rest are tuned for dark ones.
-pub const DIM: Color = Color::Rgb(138, 148, 163); // dove
-pub const INK: Color = Color::Reset;
-pub const ACCENT: Color = Color::Rgb(147, 198, 234); // morning sky
-pub const SECONDARY: Color = Color::Rgb(142, 212, 208); // pale aqua
-pub const MINT: Color = Color::Rgb(181, 221, 186); // mint leaf
-pub const ROSE: Color = Color::Rgb(229, 127, 147); // rose
+use crate::theme::{accent, dim, ink, lavender, mint, peach, pink, rose};
 
 /// Prompt shown in the composer while no turn is running, and the frames it is
 /// replaced with while one is.
@@ -33,7 +26,7 @@ pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"
 /// frame per gate keeps the animation in step with the frames we can paint.
 const SPINNER_FRAME: Duration = Duration::from_millis(160);
 
-fn row(area: Rect, offset: u16) -> Rect {
+pub(crate) fn row(area: Rect, offset: u16) -> Rect {
     Rect::new(
         area.x,
         area.y + offset.min(area.height),
@@ -51,9 +44,16 @@ fn modal_area(screen: Rect, main: Rect) -> Rect {
     }
 }
 
+// Dialogs keep one blank cell of padding on every side when the terminal has
+// room. Small terminals drop the vertical padding rather than the content.
+const DIALOG_PAD_X: u16 = 1;
+const DIALOG_PAD_Y: u16 = 1;
+
 fn dialog_bounds(bounds: Rect, width: u16, rows: u16) -> Rect {
     let width = width.min(bounds.width);
-    let height = (rows + 2).min(bounds.height);
+    let padded = rows.saturating_add(2 + DIALOG_PAD_Y * 2);
+    let pad_y = u16::from(bounds.height >= padded) * DIALOG_PAD_Y;
+    let height = rows.saturating_add(2 + pad_y * 2).min(bounds.height);
     Rect::new(
         bounds.x + (bounds.width - width) / 2,
         bounds.y + (bounds.height - height) / 2,
@@ -62,15 +62,39 @@ fn dialog_bounds(bounds: Rect, width: u16, rows: u16) -> Rect {
     )
 }
 
-fn dialog(frame: &mut Frame, bounds: Rect, width: u16, rows: u16, block: Block) -> Rect {
+fn celestial(title: &str, width: u16) -> Line<'static> {
+    let room = usize::from(width.saturating_sub(8)).max(1);
+    let star = Style::new().fg(accent()).bold();
+    Line::from(vec![
+        Span::styled(" ✦ ", star),
+        Span::styled(clip(title, room), Style::new().fg(lavender()).bold()),
+        Span::styled(" ✦ ", star),
+    ])
+}
+
+pub(crate) fn dialog_block(title: &str, width: u16) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(dim()))
+        .title(celestial(title.trim(), width))
+}
+
+pub(crate) fn dialog(frame: &mut Frame, bounds: Rect, width: u16, rows: u16, block: Block) -> Rect {
     let area = dialog_bounds(bounds, width, rows);
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
-    inner
+    let pad_y = u16::from(inner.height > rows) * DIALOG_PAD_Y;
+    let pad_x = if inner.width >= 4 { DIALOG_PAD_X } else { 0 };
+    Rect::new(
+        inner.x.saturating_add(pad_x),
+        inner.y.saturating_add(pad_y),
+        inner.width.saturating_sub(pad_x * 2),
+        inner.height.saturating_sub(pad_y * 2),
+    )
 }
 
-fn button(frame: &mut Frame, area: &mut Rect, label: &str, style: Style) -> Rect {
+pub(crate) fn button(frame: &mut Frame, area: &mut Rect, label: &str, style: Style) -> Rect {
     let text = clip(label, area.width.into());
     let bounds = Rect::new(area.x, area.y, text.width() as u16, 1);
     frame.render_widget(Span::styled(text, style), bounds);
@@ -88,8 +112,8 @@ fn context_label(context: Context, window: Option<u32>) -> String {
         Context::Reported(u) => (u64::from(u.input_tokens) + u64::from(u.output_tokens), ""),
     };
     if let Some(limit) = window.filter(|&limit| limit > 0) {
-        let percent = (100.0 * used as f64 / f64::from(limit)).min(100.0);
-        format!("{prefix}{percent:.0}% context")
+        let ratio = (used as f64 / f64::from(limit)).clamp(0.0, 1.0);
+        format!("{prefix}{:.0}% context", ratio * 100.0)
     } else {
         // Without a window percentage, fall back to the raw token total.
         format!("{prefix}{used} tokens")
@@ -97,6 +121,27 @@ fn context_label(context: Context, window: Option<u32>) -> String {
 }
 
 impl App {
+    /// Draw only the active picker over a blank screen for standalone use.
+    pub(crate) fn draw_picker(&mut self, frame: &mut Frame) {
+        self.rows.clear();
+        self.menu_area = Rect::default();
+        let screen = frame.area();
+        if screen.width < 32 || screen.height < 10 {
+            frame.render_widget(
+                Paragraph::new("Enlarge to 32 × 10\nEsc cancel").fg(dim()),
+                screen,
+            );
+            return;
+        }
+        self.draw_prompt_or_menu(frame, screen, false);
+        if let Some(Notice::Error(error)) = &self.notice {
+            frame.render_widget(
+                clip(error, screen.width.into()).fg(rose()),
+                row(screen, screen.height.saturating_sub(1)),
+            );
+        }
+    }
+
     pub fn draw(&mut self, frame: &mut Frame) {
         self.reviewed = None;
         self.review_buttons.clear();
@@ -113,9 +158,19 @@ impl App {
         let screen = frame.area();
         if screen.width < 32 || screen.height < 10 {
             frame.render_widget(
-                Paragraph::new("Enlarge to 32 × 10\nCtrl-Q to quit").fg(DIM),
+                Paragraph::new("Enlarge to 32 × 10\nCtrl-Q to quit").fg(dim()),
                 screen,
             );
+            return;
+        }
+        if self.approvals.is_empty() && self.menus.last().is_some_and(|m| m.workers) {
+            self.draw_workers(frame, screen);
+            if let Some(Notice::Error(error)) = &self.notice {
+                frame.render_widget(
+                    clip(error, screen.width.into()).fg(rose()),
+                    row(screen, screen.height - 1),
+                );
+            }
             return;
         }
         let top = self.header(frame, screen) + 1; // Leave a blank row below the header.
@@ -156,9 +211,9 @@ impl App {
         // Keep one notification row between the transcript and the composer
         // so the two never touch, even when there is nothing to report.
         let (color, message) = match &self.notice {
-            Some(Notice::Error(message)) => (ROSE, message.as_str()),
-            Some(Notice::Note(message)) => (ACCENT, message.as_str()),
-            None => (DIM, ""),
+            Some(Notice::Error(message)) => (rose(), message.as_str()),
+            Some(Notice::Note(message)) => (accent(), message.as_str()),
+            None => (dim(), ""),
         };
         let lines = wrap(message, main.width as usize);
         let height = lines.len().clamp(1, 4).min(main.height as usize) as u16;
@@ -182,51 +237,53 @@ impl App {
         }
         if let Some(registration) = &self.registration {
             let (title, message, help) = registration.display();
-            let block = Block::bordered()
-                .title(title.fg(ACCENT))
-                .title_bottom(help.fg(DIM));
+            let block = dialog_block(&title, 64).title_bottom(help.fg(dim()));
             let area = dialog(frame, screen, 64, 1, block);
-            frame.render_widget(Paragraph::new(format!(" {message}")).fg(INK), area);
+            frame.render_widget(Paragraph::new(message).fg(ink()), area);
         } else if let Some(target) = &self.deleting {
             self.deletion_shown = true;
             let main = modal_area(screen, main);
             let (question, label, risk) = match target {
                 Deletion::Session(session) => (
-                    " Delete session? ",
+                    "Delete session?",
                     format!("#{} · {}", session.id, session.title),
                     "Deletes the session and all of its threads. This cannot be undone.",
                 ),
                 Deletion::Thread { id, title } => (
-                    " Delete thread? ",
+                    "Delete thread?",
                     format!("#{id} · {title}"),
                     "Deletes this thread. This cannot be undone.",
                 ),
             };
             let width = main.width.min(72).max(1);
-            let text_width = usize::from(width.saturating_sub(3)).max(1);
+            let text_width = usize::from(width.saturating_sub(4)).max(1);
             let mut lines: Vec<(Color, String)> = wrap(risk, text_width)
                 .into_iter()
-                .map(|line| (ROSE, line))
+                .map(|line| (rose(), line))
                 .collect();
-            lines.extend(wrap(&label, text_width).into_iter().map(|line| (INK, line)));
-            let max_body = usize::from(main.height.saturating_sub(3)).max(1);
+            lines.extend(
+                wrap(&label, text_width)
+                    .into_iter()
+                    .map(|line| (ink(), line)),
+            );
+            let max_body = usize::from(if main.height >= 6 {
+                main.height.saturating_sub(5)
+            } else {
+                main.height.saturating_sub(3)
+            })
+            .max(1);
             let body = lines.len().clamp(1, max_body);
-            let block = Block::bordered().title(question.fg(ACCENT).bold());
+            let block = dialog_block(question, width);
             let area = dialog(frame, main, width, body as u16 + 1, block);
             for (i, (color, text)) in lines.iter().take(body).enumerate() {
-                frame.render_widget(
-                    Line::from(vec![Span::raw(" "), text.as_str().fg(*color)]),
-                    row(area, i as u16),
-                );
+                frame.render_widget(text.as_str().fg(*color), row(area, i as u16));
             }
             let mut actions = row(area, body as u16);
-            actions.x = actions.x.saturating_add(1);
-            actions.width = actions.width.saturating_sub(2);
             let delete = button(
                 frame,
                 &mut actions,
                 "[Delete Y]",
-                Style::new().fg(ROSE).bold(),
+                Style::new().fg(rose()).bold(),
             );
             self.deletion_buttons.push((delete, true));
             button(frame, &mut actions, "  ", Style::default());
@@ -234,22 +291,13 @@ impl App {
                 frame,
                 &mut actions,
                 "[Cancel N / Esc]",
-                Style::new().fg(ACCENT).bold(),
+                Style::new().fg(accent()).bold(),
             );
             self.deletion_buttons.push((cancel, false));
         } else if self.prompt.is_some() || (!self.menus.is_empty() && !slash) {
             let mut bounds = screen;
             bounds.height = main.bottom() - screen.y;
-            if let Some((prompt, input)) = &mut self.prompt {
-                let block = Block::bordered()
-                    .title(format!(" {} ", prompt.label()).fg(ACCENT))
-                    .title_bottom(" Enter accept · Esc back ".fg(DIM));
-                let mut area = dialog(frame, bounds, 72, 1, block);
-                button(frame, &mut area, "› ", Style::new().fg(ACCENT).bold());
-                input.render(frame, area, true);
-            } else {
-                self.draw_menu(frame, bounds);
-            }
+            self.draw_prompt_or_menu(frame, bounds, slash);
         }
     }
 
@@ -302,21 +350,21 @@ impl App {
             let (color, id) = {
                 let item = &self.pending[index];
                 let color = if item.kind == cait_client::PendingKind::Interject {
-                    ACCENT
+                    accent()
                 } else {
-                    DIM
+                    dim()
                 };
                 (color, item.id)
             };
             frame.render_widget(Line::from(clip(&text, usable)).fg(color), line);
             let mut clear = Rect::new(clear_x, line.y, clear_width, 1);
-            let target = button(frame, &mut clear, "[×]", Style::new().fg(ACCENT));
+            let target = button(frame, &mut clear, "[×]", Style::new().fg(accent()));
             self.pending_buttons.push((target, id));
         }
         if more > 0 {
             let summary = Rect::new(area.x, top + show_items as u16, area.width, 1);
             frame.render_widget(
-                Line::from(format!("· +{more} more · /queue")).fg(DIM),
+                Line::from(format!("· +{more} more · /queue")).fg(dim()),
                 summary,
             );
         }
@@ -350,62 +398,128 @@ impl App {
     }
 
     fn header(&mut self, frame: &mut Frame, screen: Rect) -> u16 {
+        let gold = Style::new().fg(accent());
         let mut height = 1;
         let mut area = row(screen, 0);
-        let gold = Style::new().fg(ACCENT);
-        button(frame, &mut area, "Cait", gold.bold());
-        let mut field = |text: &str| {
-            const SEP: &str = " · ";
-            if SEP.width() + text.width() <= usize::from(area.width) {
-                button(frame, &mut area, SEP, gold);
-            } else if height < screen.height - 4 {
-                // Wrap whole fields, leaving room for the gap, chat, notice and prompt.
-                area = row(screen, height);
-                height += 1;
-            }
-            button(frame, &mut area, text, gold)
-        };
+        let brand = button(frame, &mut area, "✦ Cait", gold.bold());
+        self.hits.push((brand, Page::Workspaces));
 
+        let list = self.on_list();
+        let neutral = Style::new().fg(ink());
+        let muted = Style::new().fg(dim());
+        let mut lines: [Vec<(String, Style, Option<Page>)>; 2] = Default::default();
         if let Some(session) = &self.session {
             let title = self.current_thread().map_or(&session.title, |t| &t.title);
-            let title_area = field(title);
-            self.hits.push((title_area, Page::Sessions));
-            self.hits.push((field(&self.options.model), Page::Model));
-            let reasoning = self
-                .options
-                .reasoning
-                .map_or_else(|| "off".to_owned(), |level| level.to_string());
-            self.hits.push((field(&reasoning), Page::Reasoning));
+            lines[0].push((title.clone(), neutral.bold(), Some(Page::Sessions)));
+            let usage = context_label(self.transcript.context, self.options.context_window);
+            if !usage.is_empty() {
+                lines[0].push((usage, muted, None));
+            }
+            let count = self.running_subagents;
+            if count > 0 {
+                let label = if count == 1 { "worker" } else { "workers" };
+                let text = if self.waiting_for_subagents {
+                    format!("Waiting for {count} {label} · type to steer")
+                } else {
+                    format!("{count} {label} running")
+                };
+                lines[0].push((text, gold, Some(Page::Workers)));
+            } else if !self.instances.is_empty() {
+                lines[0].push((
+                    format!("{} idle", self.instances.len()),
+                    gold,
+                    Some(Page::Workers),
+                ));
+            }
+        }
+        if self.session.is_some() && self.thread.is_some() && self.live.is_none() {
+            lines[0].push((
+                "offline".into(),
+                Style::new().fg(rose()),
+                Some(Page::Reconnect),
+            ));
+        }
+        let model = crate::models::label(&self.options.main_model());
+        let worker = self
+            .options
+            .worker
+            .as_ref()
+            .map(crate::models::label)
+            .unwrap_or_else(|| "off".into());
+        lines[1].push((format!("Model: {model}"), neutral, Some(Page::Model)));
+        lines[1].push((format!("Worker: {worker}"), neutral, Some(Page::Worker)));
+        if let Some(session) = &self.session {
             let approval = if session.auto_approve {
                 "Auto-approve ON"
             } else {
                 "Auto-approve OFF"
             };
-            self.hits.push((field(approval), Page::AutoApprove));
-        }
-        let cwd = self.workspace.directory.as_ref().map_or_else(
-            || format!("{} (unbound)", self.workspace.name),
-            |path| path.display().to_string(),
-        );
-        self.hits.push((field(&cwd), Page::Workspaces));
-        if self.session.is_some() {
-            let usage = context_label(self.transcript.context, self.options.context_window);
-            if !usage.is_empty() {
-                field(&usage);
-            }
-            if self.thread.is_some() && self.live.is_none() {
-                self.hits.push((field("offline"), Page::Reconnect));
-            }
+            lines[1].push((
+                approval.into(),
+                if session.auto_approve { gold } else { muted },
+                Some(Page::AutoApprove),
+            ));
         } else if self.auto_approve() {
-            self.hits
-                .push((field("Next session: auto-approve ON"), Page::AutoApprove));
+            lines[1].push((
+                "Next session: auto-approve ON".into(),
+                gold,
+                Some(Page::AutoApprove),
+            ));
+        }
+
+        const SEP: &str = " ⋆ ";
+        if list {
+            // Keep the list header on one row. Preserve the approval toggle
+            // before dropping the worker field or shortening the model name.
+            let fields = &mut lines[1];
+            let available = usize::from(area.width);
+            let required: usize = fields
+                .iter()
+                .map(|(text, _, _)| SEP.width() + text.width())
+                .sum();
+            if required > available {
+                fields.remove(1);
+                if let Some((approval, _, _)) = fields.get_mut(1) {
+                    *approval = "Auto-approve ON".into();
+                    let reserved = approval.width() + 2 * SEP.width();
+                    if available <= reserved + 7 {
+                        fields.remove(0);
+                    } else {
+                        fields[0].0 = clip(&fields[0].0, available - reserved);
+                    }
+                }
+            }
+        }
+        for (index, fields) in lines.into_iter().enumerate() {
+            let mut fresh = false;
+            if !list && index == 1 && height < screen.height - 4 {
+                // Start the configuration line below the session line.
+                area = row(screen, height);
+                height += 1;
+                fresh = true;
+            }
+            for (text, style, page) in fields {
+                if fresh {
+                    fresh = false;
+                } else if list || SEP.width() + text.width() <= usize::from(area.width) {
+                    button(frame, &mut area, SEP, Style::new().fg(dim()));
+                } else if height < screen.height - 4 {
+                    // Wrap whole fields, leaving room for the gap, chat, notice and prompt.
+                    area = row(screen, height);
+                    height += 1;
+                }
+                let bounds = button(frame, &mut area, &text, style);
+                if let Some(page) = page {
+                    self.hits.push((bounds, page));
+                }
+            }
         }
         height
     }
 
     fn session_list(&mut self, frame: &mut Frame, area: Rect) {
         if self.sessions.is_empty() {
-            frame.render_widget("No sessions yet · /new to start".fg(DIM), row(area, 0));
+            frame.render_widget("No sessions yet · /new to start".fg(dim()), row(area, 0));
             return;
         }
         let visible = area.height as usize;
@@ -417,17 +531,23 @@ impl App {
             let mut rect = row(area, (index - start) as u16);
             self.session_rows.push((rect.y, index));
             let selected = index == self.selected;
-            let style = Style::new().fg(if selected { ACCENT } else { INK });
+            let style = Style::new().fg(if selected { accent() } else { ink() });
             button(frame, &mut rect, if selected { "› " } else { "  " }, style);
             let hint = clip(&format!("#{}", session.id), rect.width as usize / 2);
             let title = clip(&session.title, rect.width as usize - hint.width() - 1);
             button(frame, &mut rect, &title, style);
-            frame.render_widget(Line::from(hint).right_aligned().fg(DIM), rect);
+            frame.render_widget(Line::from(hint).right_aligned().fg(dim()), rect);
         }
     }
 
     fn composer(&mut self, frame: &mut Frame, mut area: Rect) {
-        frame.render_widget(self.spinner().fg(ACCENT).bold(), row(area, 0));
+        let glyph = self.spinner();
+        frame.render_widget(
+            glyph
+                .fg(if glyph == PROMPT { pink() } else { lavender() })
+                .bold(),
+            row(area, 0),
+        );
         area.x += 2;
         area.width -= 2;
         if self.on_list() {
@@ -443,38 +563,126 @@ impl App {
         }
     }
 
+    fn draw_workers(&mut self, frame: &mut Frame, area: Rect) {
+        let title = self.current_thread().map_or("Thread", |t| t.title.as_str());
+        frame.render_widget(
+            celestial(&format!("Cait ⋆ Workers ⋆ {title}"), area.width),
+            row(area, 0),
+        );
+        let status = format!(
+            "{} running · {} idle",
+            self.running_subagents,
+            self.instances.len().saturating_sub(self.running_subagents)
+        );
+        frame.render_widget(status.fg(peach()), row(area, 1));
+        let height = usize::from(area.height.saturating_sub(4));
+        self.instance_scroll = self
+            .instance_scroll
+            .min(self.instances.len().saturating_sub(1));
+        let start = self
+            .instance_scroll
+            .saturating_sub(height / 2)
+            .min(self.instances.len().saturating_sub(height));
+        if self.instances.is_empty() {
+            frame.render_widget("No workers · /worker to configure".fg(dim()), row(area, 3));
+        }
+        if let Some(selected) = self.instances.get(self.instance_scroll) {
+            frame.render_widget(
+                clip(
+                    &format!("{} · {}", selected.id, selected.model),
+                    area.width.into(),
+                )
+                .fg(dim()),
+                row(area, 2),
+            );
+        }
+        self.menu_area = area;
+        for (i, child) in self.instances.iter().enumerate().skip(start).take(height) {
+            let rect = row(area, 3 + (i - start) as u16);
+            self.rows.push((rect.y, i));
+            let selected = i == self.instance_scroll;
+            let mark = if selected { "›" } else { " " };
+            let state = if child.running {
+                "✧".fg(lavender())
+            } else {
+                "✦".fg(mint())
+            };
+            let queued = if child.queued > 0 {
+                format!(" · {} queued", child.queued)
+            } else {
+                String::new()
+            };
+            let text = format!(" {}{queued}  {}", child.id, child.task);
+            let color = if selected {
+                accent()
+            } else if child.running {
+                ink()
+            } else {
+                dim()
+            };
+            frame.render_widget(
+                Line::from(vec![
+                    format!("{mark} ").fg(color),
+                    state,
+                    clip(&text, area.width.saturating_sub(3).into()).fg(color),
+                ]),
+                rect,
+            );
+        }
+        let help = if self.subagent_command.is_empty() {
+            "↑↓ select · Ctrl-X stop · Esc /back"
+        } else {
+            &self.subagent_command
+        };
+        frame.render_widget(help.fg(dim()), row(area, area.height - 1));
+    }
+
+    fn draw_prompt_or_menu(&mut self, frame: &mut Frame, bounds: Rect, slash: bool) {
+        if let Some((prompt, input)) = &mut self.prompt {
+            let block = dialog_block(prompt.label(), 72)
+                .title_bottom(" Enter accept · Esc back ".fg(dim()));
+            let mut area = dialog(frame, bounds, 72, 1, block);
+            button(frame, &mut area, "› ", Style::new().fg(pink()).bold());
+            input.render(frame, area, true);
+        } else if !self.menus.is_empty() && !slash {
+            self.draw_menu(frame, bounds);
+        }
+    }
+
     fn draw_menu(&mut self, frame: &mut Frame, area: Rect) {
         let menu = self.menus.last().unwrap();
         let filtered = menu.filtered();
         let models = menu.is_models();
-        let available = area.height.saturating_sub(4).max(2);
-        let item_height = if models && available >= 3 { 2 } else { 1 };
+        let available = area.height.saturating_sub(7).max(1) as usize;
         self.menu_area = if menu.slash {
             let rows = filtered.len().clamp(1, 12) as u16 + 1;
             let height = rows.min(area.height.saturating_sub(1));
             Rect::new(area.x, area.bottom() - height, area.width, height)
         } else {
-            let capacity = ((available - 1) / item_height).min(12);
-            let items = menu.choices.len().clamp(1, capacity as usize) as u16;
-            let rows = items * item_height + 1;
+            let capacity = available.min(12);
+            let items = menu.choices.len().clamp(1, capacity) as u16;
+            let rows = items + 1;
             let width = area
                 .width
                 .min(if menu.is_threads() || models { 96 } else { 72 });
-            let title = clip(&menu.title, usize::from(width - 4));
             let help = if menu.is_threads() {
                 if width >= 66 {
                     " ↑↓ · Enter open · Ctrl-P promote · Ctrl-D delete · Esc back "
                 } else {
                     " Ctrl-P promote Ctrl-D delete "
                 }
+            } else if models {
+                if width >= 68 {
+                    " ←→ reasoning · Ctrl-F favourite · Ctrl-B budget · Enter apply "
+                } else {
+                    " ←→ effort · Ctrl-F ★ · Enter "
+                }
             } else if menu.is_queue() {
                 " ↑↓ · Enter drop · Delete drop · Esc back "
             } else {
                 " ↑↓ · Enter select · Esc back "
             };
-            let block = Block::bordered()
-                .title(format!(" {title} ").fg(ACCENT).bold())
-                .title_bottom(help.fg(DIM));
+            let block = dialog_block(&menu.title, width).title_bottom(help.fg(dim()));
             dialog(frame, area, width, rows, block)
         };
         let area = self.menu_area;
@@ -498,45 +706,77 @@ impl App {
             frame,
             &mut header,
             &clip(title, width),
-            Style::new().fg(ACCENT).bold(),
+            Style::new().fg(accent()).bold(),
         );
-        frame.render_widget(Line::from(count).right_aligned().fg(DIM), header);
+        frame.render_widget(Line::from(count).right_aligned().fg(dim()), header);
         if filtered.is_empty() {
-            frame.render_widget("No matches".fg(DIM), row(area, 1));
+            frame.render_widget("No matches".fg(dim()), row(area, 1));
         }
-        let visible = (area.height.saturating_sub(1) / item_height) as usize;
+        let visible = area.height.saturating_sub(1) as usize;
         let start = menu
             .selected
             .saturating_sub(visible / 2)
             .min(filtered.len().saturating_sub(visible));
         for (index, choice) in filtered.iter().enumerate().skip(start).take(visible) {
-            let mut rect = row(area, 1 + (index - start) as u16 * item_height);
+            let mut rect = row(area, 1 + (index - start) as u16);
             self.rows.push((rect.y, index));
             let selected = index == menu.selected;
             button(
                 frame,
                 &mut rect,
                 if selected { "› " } else { "  " },
-                Style::new().fg(ACCENT),
+                Style::new().fg(accent()),
             );
             let width = rect.width as usize;
             if models {
-                let name = choice
-                    .label
-                    .strip_prefix("accounts/fireworks/models/")
-                    .unwrap_or(&choice.label);
+                let mut note = String::new();
+                let entry = menu
+                    .picker
+                    .as_ref()
+                    .and_then(|picker| picker.entry(&choice.action));
+                if let Some(entry) = entry {
+                    let level = entry
+                        .config
+                        .reasoning
+                        .map_or_else(|| "default".into(), |r| r.to_string());
+                    note = if selected {
+                        format!("← {level} →")
+                    } else {
+                        level
+                    };
+                } else if !matches!(choice.action, Action::Model(..)) {
+                    note = choice.hint.clone();
+                }
+                let note = clip(&note, width / 2);
+                let room = width.saturating_sub(note.width() + 1);
+                let mut label = rect;
+                label.width = room as u16;
+                if entry.is_some_and(|entry| entry.favourite) {
+                    button(frame, &mut label, "★ ", Style::new().fg(accent()));
+                }
+                let name = if let Action::Model(provider, model) = &choice.action {
+                    let provider = clip(
+                        provider,
+                        usize::from(label.width).saturating_sub(4).min(room / 2),
+                    );
+                    button(frame, &mut label, &provider, Style::new().fg(pink()));
+                    button(frame, &mut label, " • ", Style::new().fg(dim()));
+                    crate::models::short_name(model)
+                } else {
+                    &choice.label
+                };
+                button(
+                    frame,
+                    &mut label,
+                    name,
+                    Style::new().fg(if selected { accent() } else { ink() }),
+                );
                 frame.render_widget(
-                    clip(name, width).fg(if selected { ACCENT } else { INK }),
+                    Line::from(note)
+                        .right_aligned()
+                        .fg(if selected { accent() } else { dim() }),
                     rect,
                 );
-                if item_height == 2 {
-                    rect.y += 1;
-                    self.rows.push((rect.y, index));
-                    frame.render_widget(
-                        clip(&choice.hint, width).fg(if selected { INK } else { DIM }),
-                        rect,
-                    );
-                }
                 continue;
             }
             let label_space = choice.label.width().clamp(12, 14) + 1;
@@ -549,11 +789,11 @@ impl App {
                 frame,
                 &mut rect,
                 &label,
-                Style::new().fg(if selected { ACCENT } else { INK }),
+                Style::new().fg(if selected { accent() } else { ink() }),
             );
             frame.render_widget(
                 Line::from(hint)
-                    .fg(if selected { INK } else { DIM })
+                    .fg(if selected { ink() } else { dim() })
                     .right_aligned(),
                 rect,
             );
@@ -564,11 +804,11 @@ impl App {
         let request = self.approvals.front().unwrap();
         let id = request.id;
         let width = area.width.min(72).max(1);
-        // One cell of horizontal padding keeps the body off the border.
-        let text_width = usize::from(width.saturating_sub(3)).max(1);
+        // One cell of padding on each side keeps the body off the border.
+        let text_width = usize::from(width.saturating_sub(4)).max(1);
         let name = clip(
             &request.call.name,
-            usize::from(width.saturating_sub(12)).max(1),
+            usize::from(width.saturating_sub(16)).max(1),
         );
         let args = &request.call.arguments;
         let path = match (args.get("path"), args.get("file_path")) {
@@ -630,8 +870,15 @@ impl App {
             .filter(|s| !field.is_empty() && !s.trim().is_empty() && !s.contains('\0'));
         let mut lines: Vec<(Color, String)> = wrap(risk, text_width)
             .into_iter()
-            .map(|line| (ROSE, line))
+            .map(|line| (rose(), line))
             .collect();
+        if let Some(child) = &request.subagent {
+            lines.extend(
+                wrap(&format!("Worker: {child}"), text_width)
+                    .into_iter()
+                    .map(|line| (accent(), line)),
+            );
+        }
         if let Some(reason) = &request.reason {
             lines.extend(
                 wrap(
@@ -643,21 +890,21 @@ impl App {
                     text_width,
                 )
                 .into_iter()
-                .map(|line| (ACCENT, line)),
+                .map(|line| (accent(), line)),
             );
         }
         if let Some(target) = target {
             lines.extend(
                 wrap(&format!("{label}: {target:?}"), text_width)
                     .into_iter()
-                    .map(|line| (INK, line)),
+                    .map(|line| (ink(), line)),
             );
             for (key, value) in args.as_object().unwrap() {
                 if key != field {
                     lines.extend(
                         wrap(&format!("{key:?}: {value:#}"), text_width)
                             .into_iter()
-                            .map(|line| (INK, line)),
+                            .map(|line| (ink(), line)),
                     );
                 }
             }
@@ -668,7 +915,7 @@ impl App {
                     text_width,
                 )
                 .into_iter()
-                .map(|line| (INK, line)),
+                .map(|line| (ink(), line)),
             );
         }
         let valid = target.is_some();
@@ -680,8 +927,11 @@ impl App {
             .saturating_sub(area.height / 3)
             .max(8)
             .min(area.height);
-        let max_inner = max_height.saturating_sub(2);
         let chrome = 1 + u16::from(error);
+        // Keep at least five body rows before spending height on blank lines.
+        let padded = max_height >= chrome + 5 + 2 + DIALOG_PAD_Y * 2;
+        let pad_y = if padded { DIALOG_PAD_Y } else { 0 };
+        let max_inner = max_height.saturating_sub(2 + pad_y * 2);
         let max_body = usize::from(max_inner.saturating_sub(chrome)).max(1);
         let body = lines.len().clamp(1, max_body);
         let inner_rows = body as u16 + chrome;
@@ -692,25 +942,17 @@ impl App {
         if self.review_top == last && valid {
             self.reviewed = Some(id);
         }
-        let block = Block::bordered().title(format!(" Approve {name}? ").fg(ACCENT).bold());
+        let block = dialog_block(&format!("Approve {name}?"), width);
         self.review_area = dialog_bounds(area, width, inner_rows);
         let inner = dialog(frame, area, width, inner_rows, block);
         for (i, (color, text)) in lines.iter().skip(self.review_top).take(body).enumerate() {
-            frame.render_widget(
-                Line::from(vec![Span::raw(" "), text.as_str().fg(*color)]),
-                row(inner, i as u16),
-            );
+            frame.render_widget(text.as_str().fg(*color), row(inner, i as u16));
         }
         if let Some(Notice::Error(error)) = &self.notice {
-            let mut error_row = row(inner, body as u16);
-            error_row.x = error_row.x.saturating_add(1);
-            error_row.width = error_row.width.saturating_sub(1);
-            frame.render_widget(clip(error, text_width).fg(ROSE), error_row);
+            frame.render_widget(clip(error, text_width).fg(rose()), row(inner, body as u16));
         }
         let actions_row = row(inner, inner_rows - 1);
         let mut actions = actions_row;
-        actions.x = actions.x.saturating_add(1);
-        actions.width = actions.width.saturating_sub(2);
         if last > 0 {
             let range = format!(
                 "↑↓ {}–{}/{}",
@@ -725,7 +967,7 @@ impl App {
                 let mut range_area = actions;
                 range_area.x = actions.right() - range_width;
                 range_area.width = range_width;
-                frame.render_widget(Line::from(range).fg(DIM), range_area);
+                frame.render_widget(Line::from(range).fg(dim()), range_area);
                 actions.width = actions.width - range_width - 1;
             }
         }
@@ -734,7 +976,7 @@ impl App {
                 frame,
                 &mut actions,
                 "[Approve Ctrl-Y]",
-                Style::new().fg(MINT).bold(),
+                Style::new().fg(mint()).bold(),
             );
             self.review_buttons.push((approve, id, true));
         } else {
@@ -747,7 +989,7 @@ impl App {
                 frame,
                 &mut actions,
                 &format!("{hint:16}"),
-                Style::new().fg(DIM),
+                Style::new().fg(dim()),
             );
         }
         button(frame, &mut actions, "  ", Style::default());
@@ -755,7 +997,7 @@ impl App {
             frame,
             &mut actions,
             "[Deny Ctrl-N]",
-            Style::new().fg(ROSE).bold(),
+            Style::new().fg(rose()).bold(),
         );
         self.review_buttons.push((deny, id, false));
     }
@@ -804,6 +1046,29 @@ mod tests {
     }
 
     #[test]
+    fn header_shows_live_subagents_and_steering_while_waiting() {
+        use cait_client::{Event, EventKind, ServerEvent, ThreadId};
+        let mut app = chat("Notes");
+        for (running, waiting, label) in [
+            (2, false, "2 workers running"),
+            (1, true, "Waiting for 1 worker · type to steer"),
+            (0, false, ""),
+        ] {
+            app.receive(ServerEvent::Agent(Event::new(
+                ThreadId::FIRST,
+                EventKind::SubagentActivity {
+                    running,
+                    waiting,
+                    instances: vec![],
+                },
+            )));
+            let screen = rows(&mut app, 55, 13).join("\n");
+            assert_eq!(screen.contains("worker"), running > 0);
+            assert!(screen.contains(label));
+        }
+    }
+
+    #[test]
     fn compact_header_prompt_and_transcript_use_the_terminal_background() {
         let mut app = chat("Notes");
         app.transcript
@@ -820,25 +1085,34 @@ mod tests {
                 .map(|x| buffer[(x, y)].symbol())
                 .collect::<String>()
         };
+        assert_eq!(line(0).trim_end(), "✦ Cait ⋆ Notes ⋆ 49 tokens");
         assert_eq!(
-            line(0).trim_end(),
-            "Cait · Notes · model · off · Auto-approve OFF · /project · 49 tokens"
+            line(1).trim_end(),
+            "Model: provider model default ⋆ Worker: off ⋆ Auto-approve OFF"
         );
-        assert_eq!(line(1).trim_end(), "");
         assert_eq!(line(2).trim_end(), "");
-        assert_eq!(line(3).trim_end(), "Cait");
-        assert_eq!(line(4), "x".repeat(140));
-        assert_eq!(line(5).trim_end(), "");
+        assert_eq!(line(3).trim_end(), "");
+        assert_eq!(line(4).trim_end(), "Cait");
+        assert_eq!(line(5), "x".repeat(140));
+        assert_eq!(line(6).trim_end(), "");
         assert_eq!(line(10).trim_end(), "");
         assert_eq!(line(11).trim_end(), "›");
-        for x in 0..line(0).trim_end().width() as u16 {
-            assert_eq!(buffer[(x, 0)].fg, ACCENT);
-        }
-        for page in [Page::Model, Page::Reasoning, Page::Workspaces] {
+        assert_eq!(buffer[(0, 0)].fg, accent());
+        assert_eq!(buffer[(6, 0)].fg, dim());
+        assert_eq!(buffer[(9, 0)].fg, ink());
+        assert_eq!(buffer[(17, 0)].fg, dim());
+        for (page, color) in [
+            (Page::Model, ink()),
+            (Page::Worker, ink()),
+            (Page::AutoApprove, dim()),
+            (Page::Workspaces, accent()),
+        ] {
             let (rect, _) = app.hits.iter().find(|(_, p)| *p == page).unwrap();
-            assert_eq!(buffer[(rect.x, rect.y)].fg, ACCENT);
+            assert_eq!(buffer[(rect.x, rect.y)].fg, color);
         }
-        assert_eq!(buffer[(0, 11)].fg, ACCENT);
+        let (title, _) = app.hits.iter().find(|(_, p)| *p == Page::Sessions).unwrap();
+        assert_eq!(buffer[(title.x, title.y)].fg, ink());
+        assert_eq!(buffer[(0, 11)].fg, pink());
         assert!(buffer.content().iter().all(|cell| cell.bg == Color::Reset));
 
         app.options.context_window = Some(100);
@@ -846,21 +1120,29 @@ mod tests {
         let usage: String = (0..140)
             .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
             .collect();
-        assert!(usage.trim_end().ends_with("/project · 49% context"));
+        assert_eq!(usage.trim_end(), "✦ Cait ⋆ Notes ⋆ 49% context");
     }
 
     #[test]
-    fn reasoning_sits_on_the_top_bar_after_the_model() {
+    fn reasoning_sits_on_the_second_header_line_after_the_model() {
         let mut app = chat("Notes");
         app.options.reasoning = Some(Reasoning::High);
-        let expected = "Cait · Notes · model · high · Auto-approve OFF · /project";
-        let screen = rows(&mut app, expected.width() as u16, 12);
-        assert_eq!(screen[0], expected);
-        assert!(screen[1].trim().is_empty());
+        let screen = rows(&mut app, 96, 12);
+        assert_eq!(screen[0].trim_end(), "✦ Cait ⋆ Notes");
+        assert_eq!(
+            screen[1].trim_end(),
+            "Model: provider model high ⋆ Worker: off ⋆ Auto-approve OFF"
+        );
+        assert!(screen[2].trim().is_empty());
         assert!(
             app.hits
                 .iter()
-                .any(|(rect, page)| rect.y == 0 && *page == Page::Reasoning)
+                .any(|(rect, page)| rect.y == 1 && *page == Page::Worker)
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|(rect, page)| rect.y == 1 && *page == Page::Model)
         );
     }
 
@@ -870,22 +1152,23 @@ mod tests {
         app.thread = Some(cait_client::ThreadId(1));
         app.transcript.context = Context::Compacted(Some(49));
         let screen = rows(&mut app, 32, 10);
-        assert_eq!(screen[0].trim_end(), "Cait · Notes · model · off");
-        assert_eq!(screen[1].trim_end(), "Auto-approve OFF · /project");
-        assert_eq!(screen[2].trim_end(), "~49 tokens · offline");
-        assert!(screen[3].trim().is_empty());
+        assert_eq!(screen[0].trim_end(), "✦ Cait ⋆ Notes ⋆ ~49 tokens");
+        assert_eq!(screen[1].trim_end(), "offline");
+        assert_eq!(screen[2].trim_end(), "Model: provider model default");
+        assert_eq!(screen[3].trim_end(), "Worker: off ⋆ Auto-approve OFF");
+        assert!(screen[4].trim().is_empty());
         assert!(
             app.hits
-                .contains(&(Rect::new(0, 1, 16, 1), Page::AutoApprove))
+                .contains(&(Rect::new(14, 3, 16, 1), Page::AutoApprove))
         );
         assert!(
             app.hits
-                .contains(&(Rect::new(19, 1, 8, 1), Page::Workspaces))
+                .contains(&(Rect::new(0, 0, 6, 1), Page::Workspaces))
         );
-        assert!(
-            app.hits
-                .contains(&(Rect::new(13, 2, 7, 1), Page::Reconnect))
-        );
+        assert!(app.hits.contains(&(Rect::new(0, 1, 7, 1), Page::Reconnect)));
+        assert!(app.hits.contains(&(Rect::new(9, 0, 5, 1), Page::Sessions)));
+        assert!(app.hits.contains(&(Rect::new(0, 2, 29, 1), Page::Model)));
+        assert!(app.hits.contains(&(Rect::new(0, 3, 11, 1), Page::Worker)));
     }
 
     #[test]
@@ -894,14 +1177,16 @@ mod tests {
         let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
         app.transcript.commit(Message::assistant(text));
         let screen = rows(&mut app, 50, 12);
+        assert_eq!(screen[0].trim_end(), "✦ Cait ⋆ Notes");
         assert_eq!(
-            screen[0].trim_end(),
-            "Cait · Notes · model · off · Auto-approve OFF"
+            screen[1].trim_end(),
+            "Model: provider model default ⋆ Worker: off"
         );
-        assert_eq!(screen[1].trim_end(), "/project");
-        assert!(screen[2].trim().is_empty());
-        assert!(!screen[3].trim().is_empty());
+        assert_eq!(screen[2].trim_end(), "Auto-approve OFF");
+        assert!(screen[3].trim().is_empty());
+        assert!(!screen[4].trim().is_empty());
         assert!(!screen[8].trim().is_empty());
+        assert!(screen[9].trim().is_empty());
         assert!(screen[10].trim().is_empty());
         assert_eq!(screen[11].trim_end(), PROMPT);
     }

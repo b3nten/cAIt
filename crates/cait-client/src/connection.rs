@@ -131,7 +131,7 @@ impl Client {
             return Err(Error::Server(message));
         }
         if path == LIVE
-            || (path == COMPLETIONS
+            || ((path == COMPLETIONS || path == TURNS)
                 && !header(&reply.response, "content-type")?.starts_with("text/event-stream"))
         {
             return Err(Error::Protocol);

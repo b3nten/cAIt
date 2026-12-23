@@ -1,6 +1,6 @@
 use ratatui::{style::Color, text::Span};
 
-use crate::view::{ACCENT, DIM, INK, MINT, SECONDARY};
+use crate::theme::{accent, dim, ink, mint, secondary};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Language {
@@ -147,18 +147,18 @@ impl Language {
 
     fn token(self, source: &str) -> (usize, Color) {
         if self == Self::Plain {
-            return (source.len(), INK);
+            return (source.len(), ink());
         }
         let first = source.chars().next().unwrap();
         let hash_comments = matches!(self, Self::Python | Self::Shell | Self::Generic);
         let slash_comments = !matches!(self, Self::Python | Self::Shell);
         if (hash_comments && first == '#') || (slash_comments && source.starts_with("//")) {
-            return (source.find('\n').unwrap_or(source.len()), DIM);
+            return (source.find('\n').unwrap_or(source.len()), dim());
         }
         if slash_comments && source.starts_with("/*") {
             return (
                 source[2..].find("*/").map_or(source.len(), |end| end + 4),
-                DIM,
+                dim(),
             );
         }
         if self == Self::Rust {
@@ -169,13 +169,13 @@ impl Language {
                     let length = body
                         .find(&delimiter)
                         .map_or(source.len(), |end| end + 2 * hashes + 3);
-                    return (length, MINT);
+                    return (length, mint());
                 }
             }
             if first == '\'' && source[1..].starts_with(identifier) {
                 let end = 1 + word_len(&source[1..]);
                 if !source[end..].starts_with('\'') {
-                    return (end, SECONDARY);
+                    return (end, secondary());
                 }
             }
         }
@@ -186,13 +186,13 @@ impl Language {
             let raw = (self == Self::Go && first == '`') || (self == Self::Shell && first == '\'');
             let end = quoted_len(source, delimiter, raw);
             let key = self == Self::Json && source[end..].trim_start().starts_with(':');
-            return (end, if key { SECONDARY } else { MINT });
+            return (end, if key { secondary() } else { mint() });
         }
         if first.is_ascii_digit() {
             let end = source
                 .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.')
                 .unwrap_or(source.len());
-            return (end, ACCENT);
+            return (end, accent());
         }
         if identifier(first) || first == '$' {
             let end = first.len_utf8() + word_len(&source[first.len_utf8()..]);
@@ -201,18 +201,18 @@ impl Language {
                 word,
                 "true" | "false" | "null" | "nil" | "None" | "True" | "False" | "undefined"
             ) {
-                ACCENT
+                accent()
             } else if self.keyword(word) {
-                ACCENT
+                accent()
             } else if first == '$' || first.is_uppercase() || source[end..].starts_with(['(', '!'])
             {
-                SECONDARY
+                secondary()
             } else {
-                INK
+                ink()
             };
             return (end, color);
         }
-        (first.len_utf8(), INK)
+        (first.len_utf8(), ink())
     }
 }
 
@@ -256,15 +256,15 @@ mod tests {
     #[test]
     fn recognizes_language_presets_and_preserves_source() {
         for (label, source, expected, color) in [
-            ("rs", "fn main() {}", "fn", ACCENT),
-            ("JS", "const name = `hi`;", "`hi`", MINT),
-            ("tsx", "interface Props {}", "interface", ACCENT),
-            ("py", "def f(): # ok", "# ok", DIM),
-            ("bash", "echo \"#hi\" $HOME", "$HOME", SECONDARY),
-            ("json", "{\"x\": 42}", "\"x\"", SECONDARY),
-            ("go", "func main() {}", "func", ACCENT),
-            ("unknown", "π = 3.14", "3.14", ACCENT),
-            ("text", "if true", "if true", INK),
+            ("rs", "fn main() {}", "fn", accent()),
+            ("JS", "const name = `hi`;", "`hi`", mint()),
+            ("tsx", "interface Props {}", "interface", accent()),
+            ("py", "def f(): # ok", "# ok", dim()),
+            ("bash", "echo \"#hi\" $HOME", "$HOME", secondary()),
+            ("json", "{\"x\": 42}", "\"x\"", secondary()),
+            ("go", "func main() {}", "func", accent()),
+            ("unknown", "π = 3.14", "3.14", accent()),
+            ("text", "if true", "if true", ink()),
         ] {
             let tokens: Vec<_> = spans(label, source).collect();
             assert!(
@@ -286,14 +286,14 @@ mod tests {
     #[test]
     fn keeps_multiline_and_partial_tokens_intact() {
         for (label, token, color) in [
-            ("rust", "'static", SECONDARY),
-            ("rust", "'界'", MINT),
-            ("rust", "r##\"a\"#b\"##", MINT),
-            ("rust", "/* a\n b */", DIM),
-            ("js", "\"a\\\"//b\"", MINT),
-            ("python", "'''a\nb'''", MINT),
-            ("go", "`a\\`", MINT),
-            ("json", "\"unfinished\\", MINT),
+            ("rust", "'static", secondary()),
+            ("rust", "'界'", mint()),
+            ("rust", "r##\"a\"#b\"##", mint()),
+            ("rust", "/* a\n b */", dim()),
+            ("js", "\"a\\\"//b\"", mint()),
+            ("python", "'''a\nb'''", mint()),
+            ("go", "`a\\`", mint()),
+            ("json", "\"unfinished\\", mint()),
         ] {
             assert_eq!(
                 spans(label, token).collect::<Vec<_>>(),

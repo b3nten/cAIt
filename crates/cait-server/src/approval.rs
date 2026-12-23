@@ -23,6 +23,7 @@ pub(crate) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// A pending human decision sent from a blocked tool call to the thread pump.
 pub(crate) struct ApprovalRequest {
     pub approval: Approval,
+    pub cancel: cait_core::CancelToken,
     pub reply: oneshot::Sender<bool>,
 }
 
@@ -48,6 +49,7 @@ pub(crate) struct Reviewed {
     web: Option<cait_core::Toolbox>,
     inner: Arc<dyn ToolExecutor>,
     managed: bool,
+    turn: Option<cait_protocol::SandboxMode>,
     external: Option<Arc<ExternalFiles>>,
     auto_approve: Arc<AtomicBool>,
     messages: mpsc::UnboundedSender<ApprovalRequest>,
@@ -67,6 +69,7 @@ impl Reviewed {
     ) -> Self {
         Self {
             web: None,
+            turn: None,
             inner,
             managed,
             external,
@@ -75,6 +78,26 @@ impl Reviewed {
             review,
             events,
         }
+    }
+
+    /// Stateless callers have no interactive approval channel. Automatic
+    /// review still runs; a fallback to human approval must fail closed.
+    pub(crate) fn for_turn(
+        tools: cait_core::Toolbox,
+        sandbox: cait_protocol::SandboxMode,
+        review: ReviewSetup,
+    ) -> Self {
+        let mut gate = Self::new(
+            Arc::new(tools),
+            true,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            mpsc::unbounded_channel().0,
+            Some(review),
+            broadcast::channel(1).0,
+        );
+        gate.turn = Some(sandbox);
+        gate
     }
 
     pub(crate) fn with_web(mut self, web: Option<cait_core::Toolbox>) -> Self {
@@ -111,6 +134,25 @@ impl Reviewed {
                     "Direct HTTP request"
                 },
             });
+        }
+        if let Some(mode) = self.turn {
+            let reason = match call.name.as_str() {
+                "web_fetch" | "web_search" => {
+                    cait_tools::web::validate(&call.name, &call.arguments)?;
+                    Some("Web request from a stateless turn")
+                }
+                "bash" if mode == cait_protocol::SandboxMode::Unsandboxed => {
+                    Some("Unsandboxed host command from a stateless turn")
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Ok(Route {
+                    executor: self.inner.as_ref(),
+                    gate: Gate::AutoOrHuman,
+                    reason,
+                });
+            }
         }
         if !self.managed {
             return Ok(Route {
@@ -191,8 +233,10 @@ impl Reviewed {
         let (reply, decision) = oneshot::channel();
         self.messages
             .send(ApprovalRequest {
+                cancel: ctx.cancel.clone(),
                 approval: Approval {
                     id,
+                    subagent: ctx.subagent.clone(),
                     call: call.clone(),
                     reason,
                 },
@@ -312,6 +356,14 @@ impl Reviewed {
                     }
                 }
             }
+        }
+        if human && self.turn.is_some() {
+            return Some(ToolResult::denied(
+                &call.id,
+                &call.name,
+                DeniedBy::Policy,
+                "interactive approval unavailable for stateless turns",
+            ));
         }
         if human {
             if self
@@ -507,6 +559,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stateless_web_calls_fail_closed_without_a_human() {
+        let call = ToolCall::new("s", "web_search", json!({"query":"docs"}));
+        for verdict in [deny(), ask(), allow()] {
+            let allowed = matches!(verdict, Ok(Verdict::Allow { .. }));
+            let (policy, _, _) = reviewed(true, Some(verdict));
+            let tools = Reviewed::for_turn(
+                cait_tools::web::tools(Some(Arc::new(NoKey))).unwrap(),
+                cait_protocol::SandboxMode::ReadOnly,
+                policy.review.unwrap(),
+            );
+            let result = tools.execute(&call, &ToolContext::default()).await;
+            assert_eq!(result.is_denied(), !allowed);
+            assert_eq!(
+                result.text().contains("key requested after approval"),
+                allowed
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn web_approval_precedes_credentials_and_network() {
         let ctx = ToolContext::default();
         let fetch = ToolCall::new("f", "web_fetch", json!({"url":"https://docs.rs/"}));
@@ -563,13 +635,17 @@ mod tests {
     async fn reviewer_ask_requests_a_person_with_the_reason() {
         let (tools, mut pending, mut events) = reviewed(true, Some(ask()));
         let call = host_call();
-        let ctx = ToolContext::default();
+        let ctx = ToolContext {
+            subagent: Some("Ada (reviewer)".into()),
+            ..Default::default()
+        };
         let execution = tools.execute(&call, &ctx);
         let answer = async {
             let request = timeout(Duration::from_secs(2), pending.recv())
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(request.approval.subagent.as_deref(), Some("Ada (reviewer)"));
             assert_eq!(
                 request.approval.reason.as_deref(),
                 Some("needs explicit consent")

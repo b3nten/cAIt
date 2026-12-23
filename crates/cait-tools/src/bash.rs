@@ -93,6 +93,7 @@ impl Tool for Bash {
         ToolSpec {
             name: "bash".into(),
             description: "Run Bash in the workspace sandbox without network access. \
+                HOME and TMPDIR are fresh for each call. Only workspace files persist between calls. \
                 Output is bounded. Use read, write and edit for file contents."
                 .into(),
             schema: schema(properties, &["command"]),

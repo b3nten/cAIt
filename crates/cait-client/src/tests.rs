@@ -198,3 +198,171 @@ async fn premature_eof_is_not_a_successful_partial_answer() {
     assert!(stream.finish().await.is_err());
     peer.await.unwrap();
 }
+
+fn turn_request() -> TurnRequest {
+    TurnRequest::new(
+        ModelConfig {
+            provider: "mock".into(),
+            model: "test".into(),
+            reasoning: None,
+        },
+        cait_core::Message::user("hello"),
+    )
+}
+
+#[tokio::test]
+async fn turn_streams_events_and_finish_returns_the_terminal_result() {
+    let (socket, client) = endpoint().await;
+    let endpoint = client.0.clone();
+    let usage = cait_core::Usage {
+        input_tokens: 7,
+        output_tokens: 3,
+        cached_input_tokens: None,
+        reasoning_tokens: None,
+    };
+    let peer = tokio::spawn(async move {
+        let (mut io, request, body) = verified_request(&socket, &endpoint).await;
+        assert!(request.starts_with("POST /v3/turns HTTP/1.1\r\n"));
+        let request: TurnRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request.model.provider, "mock");
+        assert_eq!(request.model.model, "test");
+        assert_eq!(request.input.text(), "hello");
+        let events = [
+            cait_protocol::TurnEvent::Event(EventKind::TurnStarted {
+                turn: cait_protocol::TurnId(1),
+            }),
+            cait_protocol::TurnEvent::Event(EventKind::Committed {
+                content: cait_core::Message::user("hello"),
+            }),
+            cait_protocol::TurnEvent::Event(EventKind::Delta {
+                delta: cait_core::Delta::text("done"),
+            }),
+            cait_protocol::TurnEvent::Event(EventKind::Committed {
+                content: cait_core::Message::assistant("done"),
+            }),
+            cait_protocol::TurnEvent::Completed(usage),
+        ];
+        let mut data = String::new();
+        for event in events {
+            data.push_str("data: ");
+            data.push_str(&serde_json::to_string(&event).unwrap());
+            data.push_str("\r\n\r\n");
+        }
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{data}",
+            data.len()
+        );
+        io.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let mut stream = client.turn(turn_request()).await.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap(),
+        EventKind::TurnStarted {
+            turn: cait_protocol::TurnId(1)
+        }
+    );
+    let completed = stream.finish().await.unwrap();
+    assert_eq!(completed.answer, cait_core::Message::assistant("done"));
+    assert_eq!(
+        completed.messages,
+        vec![
+            cait_core::Message::user("hello"),
+            cait_core::Message::assistant("done")
+        ]
+    );
+    assert_eq!(completed.usage.input_tokens, 7);
+    assert_eq!(completed.usage.output_tokens, 3);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn turn_fails_when_the_stream_ends_without_a_terminal_result() {
+    let (socket, client) = endpoint().await;
+    let endpoint = client.0.clone();
+    let peer = tokio::spawn(async move {
+        let (mut io, request, _) = verified_request(&socket, &endpoint).await;
+        assert!(request.starts_with("POST /v3/turns HTTP/1.1\r\n"));
+        let event = cait_protocol::TurnEvent::Event(EventKind::Delta {
+            delta: cait_core::Delta::text("draft"),
+        });
+        let data = format!("data: {}\r\n\r\n", serde_json::to_string(&event).unwrap());
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{data}",
+            data.len()
+        );
+        io.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let mut stream = client.turn(turn_request()).await.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap(),
+        EventKind::Delta {
+            delta: cait_core::Delta::text("draft")
+        }
+    );
+    assert!(matches!(stream.finish().await, Err(Error::Protocol)));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn turn_surfaces_a_server_error_event() {
+    let (socket, client) = endpoint().await;
+    let endpoint = client.0.clone();
+    let peer = tokio::spawn(async move {
+        let (mut io, _, _) = verified_request(&socket, &endpoint).await;
+        let event = cait_protocol::TurnEvent::Error("boom".into());
+        let data = format!("data: {}\r\n\r\n", serde_json::to_string(&event).unwrap());
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{data}",
+            data.len()
+        );
+        io.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let stream = client.turn(turn_request()).await.unwrap();
+    assert!(matches!(stream.finish().await, Err(Error::Server(message)) if message == "boom"));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn turn_finish_returns_the_result_after_the_stream_was_consumed() {
+    let (socket, client) = endpoint().await;
+    let endpoint = client.0.clone();
+    let peer = tokio::spawn(async move {
+        let (mut io, _, _) = verified_request(&socket, &endpoint).await;
+        let events = [
+            cait_protocol::TurnEvent::Event(EventKind::Committed {
+                content: cait_core::Message::assistant("done"),
+            }),
+            cait_protocol::TurnEvent::Completed(cait_core::Usage {
+                input_tokens: 1,
+                output_tokens: 2,
+                cached_input_tokens: None,
+                reasoning_tokens: None,
+            }),
+        ];
+        let mut data = String::new();
+        for event in events {
+            data.push_str("data: ");
+            data.push_str(&serde_json::to_string(&event).unwrap());
+            data.push_str("\r\n\r\n");
+        }
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{data}",
+            data.len()
+        );
+        io.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let mut stream = client.turn(turn_request()).await.unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.unwrap());
+    }
+    assert_eq!(events.len(), 1);
+    let completed = stream.finish().await.unwrap();
+    assert_eq!(completed.answer.text(), "done");
+    assert_eq!(
+        completed.messages,
+        vec![cait_core::Message::assistant("done")]
+    );
+    assert_eq!(completed.usage.output_tokens, 2);
+    peer.await.unwrap();
+}

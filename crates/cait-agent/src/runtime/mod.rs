@@ -2,9 +2,12 @@
 //! calls; `run` repeats until the model finishes. `Thread` adds a mailbox.
 mod compaction;
 mod context;
+mod delegation;
 mod driver;
 mod event;
 mod history;
+mod instance;
+mod subagent;
 mod supervisor;
 mod thread;
 
@@ -12,6 +15,7 @@ pub use compaction::{Checkpoint, CompactionPolicy, Compactor};
 pub use context::ContextSource;
 pub use event::*;
 pub use history::*;
+pub use subagent::{Subagent, SubagentContext};
 pub use supervisor::{SpawnSpec, Supervisor};
 pub use thread::{Thread, ThreadHandle};
 
@@ -56,6 +60,10 @@ pub struct Agent {
     model: Arc<dyn Model>,
     models: Option<Arc<dyn ModelSource>>,
     tools: Arc<dyn ToolExecutor>,
+    subagents: Arc<[Subagent]>,
+    worker_tools: bool,
+    subagent_context: Option<Arc<dyn SubagentContext>>,
+    max_subagents: usize,
     request: CompletionRequest,
     history: Vec<Arc<Message>>,
     history_items: History<()>,
@@ -80,6 +88,27 @@ impl AgentBuilder {
         self.0.tools = tools;
         self
     }
+    /// Enable these named delegates on live threads. One-shot `step` and `run`
+    /// have no mailbox and do not advertise delegation tools.
+    pub fn subagents(mut self, definitions: impl IntoIterator<Item = Subagent>) -> Self {
+        self.0.subagents = definitions.into_iter().collect();
+        self
+    }
+    /// Expose a single explicitly configured role through task-only worker
+    /// tools instead of the default named subagent tools.
+    pub fn worker_tools(mut self) -> Self {
+        self.0.worker_tools = true;
+        self
+    }
+    pub fn subagent_context(mut self, context: Arc<dyn SubagentContext>) -> Self {
+        self.0.subagent_context = Some(context);
+        self
+    }
+    /// Concurrently active subagents, excluding idle conversations (default: 6).
+    pub fn max_subagents(mut self, limit: usize) -> Self {
+        self.0.max_subagents = limit;
+        self
+    }
     pub fn models(mut self, models: Arc<dyn ModelSource>) -> Self {
         self.0.models = Some(models);
         self
@@ -101,8 +130,13 @@ impl AgentBuilder {
         self.0.cancel = cancel;
         self
     }
+    pub fn try_build(self) -> Result<Agent, String> {
+        subagent::validate(&self.0)?;
+        Ok(self.0)
+    }
+    /// Panics for invalid subagent definitions. Use `try_build` for user input.
     pub fn build(self) -> Agent {
-        self.0
+        self.try_build().expect("invalid agent configuration")
     }
 }
 
@@ -138,6 +172,10 @@ impl Agent {
             model,
             models: None,
             tools: Arc::new(Toolbox::new()),
+            subagents: Arc::default(),
+            worker_tools: false,
+            subagent_context: None,
+            max_subagents: 6,
             request: CompletionRequest::default(),
             history: Vec::new(),
             history_items: History::default(),
@@ -193,6 +231,19 @@ impl Agent {
             .map(|duration| tokio::time::Instant::now() + duration);
         driver.step(deadline).await.map_err(Into::into)
     }
+    /// One-shot execution with live progress, without a supervisor or mailbox.
+    /// Dropping this future cancels the driver and its running tools.
+    pub async fn run_observed(
+        self,
+        input: Message,
+        events: tokio::sync::mpsc::UnboundedSender<EventKind>,
+    ) -> Result<Run, AgentError> {
+        driver::Driver::direct(self)
+            .observed_turn(input, events)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn run(&self, prompt: impl Into<String>) -> Result<Run, AgentError> {
         let mut driver = driver::Driver::direct(self.clone());
         driver.turn(prompt.into()).await.map_err(Into::into)

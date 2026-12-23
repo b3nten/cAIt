@@ -32,6 +32,7 @@ async fn finish(thread: &mut Session) {
             | ServerEvent::SessionUpdated(_)
             | ServerEvent::ThreadUpdated(_)
             | ServerEvent::Item(_) => {}
+            ServerEvent::WorkerWarning(error) => panic!("unexpected subagent warning: {error}"),
         }
     }
 }

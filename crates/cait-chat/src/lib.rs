@@ -4,9 +4,13 @@ mod highlight;
 mod input;
 mod markdown;
 mod menu;
+mod models;
+mod pick;
 mod provider;
+pub use pick::pick_model;
 #[cfg(test)]
 mod tests;
+mod theme;
 mod transcript;
 mod view;
 
@@ -31,7 +35,7 @@ use app::App;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-struct Screen;
+pub(crate) struct Screen;
 
 impl Drop for Screen {
     fn drop(&mut self) {
@@ -57,6 +61,7 @@ pub async fn run(
             "Chat needs an interactive terminal. For a single prompt, use cait ask.".into(),
         );
     }
+    theme::load();
     let workspace = client.create_workspace(std::env::current_dir()?).await?;
     let mut app = App::new(client, options, workspace);
     app.start(new_session).await?;

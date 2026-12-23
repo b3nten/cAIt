@@ -1,5 +1,5 @@
 use super::*;
-use cait_core::{Role, ToolContext, ToolError, ToolResult};
+use cait_core::{Role, ToolCall, ToolContext, ToolError, ToolOutput, ToolResult};
 use futures_util::StreamExt;
 use std::{collections::VecDeque, future::pending};
 use tokio::{
@@ -29,7 +29,9 @@ async fn receive(mail: &mut Option<Mailbox>) -> Input {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Phase {
+    Children,
     Completion,
     Tool,
     Compaction,
@@ -52,6 +54,7 @@ enum Work {
 }
 
 struct Steering {
+    child: Option<ThreadId>,
     id: Option<QueueId>,
     text: String,
 }
@@ -81,6 +84,7 @@ impl From<Stop> for AgentError {
 pub(super) struct Driver {
     agent: Agent,
     mail: Option<Mailbox>,
+    observer: Option<tokio::sync::mpsc::UnboundedSender<EventKind>>,
     queued: VecDeque<Work>,
     token_correction: u32,
     steering: Vec<Steering>,
@@ -102,6 +106,7 @@ impl Driver {
         Self {
             agent,
             mail: None,
+            observer: None,
             queued: VecDeque::new(),
             token_correction: 0,
             steering: vec![],
@@ -116,6 +121,7 @@ impl Driver {
         Self {
             agent,
             mail: Some(mail),
+            observer: None,
             queued: VecDeque::new(),
             token_correction: 0,
             steering: vec![],
@@ -128,6 +134,8 @@ impl Driver {
     fn emit(&self, kind: EventKind) {
         if let Some(mail) = &self.mail {
             let _ = mail.output.send(Event::new(self.agent.id, kind));
+        } else if let Some(observer) = &self.observer {
+            let _ = observer.send(kind);
         }
     }
 
@@ -193,7 +201,11 @@ impl Driver {
 
     fn steer(&mut self, text: String) {
         let id = self.next_queue_id();
-        self.steering.push(Steering { id: Some(id), text });
+        self.steering.push(Steering {
+            child: None,
+            id: Some(id),
+            text,
+        });
         self.publish_pending();
     }
 
@@ -201,12 +213,19 @@ impl Driver {
         std::mem::take(&mut self.steering)
     }
 
-    fn drain_steering(&mut self) -> Vec<String> {
+    fn drain_steering(&mut self) -> Vec<Message> {
         let steering = self.take_steering();
         if steering.iter().any(|item| item.id.is_some()) {
             self.publish_pending();
         }
-        steering.into_iter().map(|item| item.text).collect()
+        steering
+            .into_iter()
+            .map(|item| {
+                let mut message = Message::user(item.text);
+                message.subagent_report = item.id.is_none();
+                message
+            })
+            .collect()
     }
 
     fn drop_queued(&mut self, id: QueueId) {
@@ -232,13 +251,13 @@ impl Driver {
     }
 
     fn configure(&mut self, change: SettingsChange) {
-        if let Some(name) = change.model {
+        if let Some(ref name) = change.model {
             let resolved = self
                 .agent
                 .models
                 .as_ref()
                 .ok_or_else(|| "this agent has a fixed model".to_owned())
-                .and_then(|models| models.resolve(&name).map_err(|e| e.to_string()));
+                .and_then(|models| models.resolve(name).map_err(|e| e.to_string()));
             match resolved {
                 Ok(model) => {
                     self.agent.model = model;
@@ -247,8 +266,8 @@ impl Driver {
                 Err(reason) => return self.emit(EventKind::ConfigureFailed { reason }),
             }
         }
-        if let Some(level) = change.reasoning {
-            self.agent.request.reasoning = Some(level);
+        if change.model.is_some() || change.reasoning.is_some() {
+            self.agent.request.reasoning = change.reasoning;
         }
         if let Some(mail) = &self.mail {
             mail.supervisor.update(&self.agent);
@@ -284,21 +303,49 @@ impl Driver {
         }
     }
 
-    fn child(&mut self, news: EventKind, active: bool) {
+    fn child(&mut self, news: EventKind, active: bool, waiting: bool) {
+        let Some(summary) = self.mail.as_ref().unwrap().supervisor.acknowledge(&news) else {
+            return; // A cancelled turn cannot wake a later turn.
+        };
         let notice = match &news {
             EventKind::ChildSaid { child, text } => {
-                Some(format!("<subagent id=\"{child}\">\n{text}\n</subagent>"))
+                let heading = summary
+                    .as_ref()
+                    .map(instance::Summary::heading)
+                    .unwrap_or_else(|| format!("Subagent {child}"));
+                Some((*child, format!("{heading}\n{text}")))
             }
-            EventKind::ChildStopped {
-                child,
-                error: Some(error),
-            } => Some(format!("Subagent {child} failed: {error}")),
+            EventKind::ChildStopped { child, error } if summary.is_some() || error.is_some() => {
+                let heading = summary
+                    .as_ref()
+                    .map(instance::Summary::heading)
+                    .unwrap_or_else(|| format!("Subagent {child} failed"));
+                Some((
+                    *child,
+                    format!("{heading}\n{}", error.as_deref().unwrap_or("Stopped")),
+                ))
+            }
             _ => None,
         };
         self.emit(news);
-        if let Some(text) = notice {
+        // Finishing one of several queued tasks changes the displayed task
+        // even if the wait continues and the active count stays the same.
+        if let Some(summary) = &summary
+            && (!waiting || summary.running)
+        {
+            self.activity(waiting);
+        }
+        if summary.is_some() && !active {
+            // Closing an idle named instance is not a request for another turn.
+            return;
+        }
+        if let Some((child, text)) = notice {
             if active {
-                self.steering.push(Steering { id: None, text });
+                self.steering.push(Steering {
+                    child: Some(child),
+                    id: None,
+                    text,
+                });
             } else {
                 self.queued.push_back(Work::Turn {
                     id: None,
@@ -376,7 +423,7 @@ impl Driver {
             tokio::select! {
                 _ = self.agent.cancel.cancelled() => break,
                 input = receive(&mut self.mail) => match input {
-                    Input::Child(news) => self.child(*news, false),
+                    Input::Child(news) => self.child(*news, false, false),
                     Input::Command(cmd) => match cmd {
                         Command::Say { text } => {
                             self.queue_turn(text, PendingKind::Say);
@@ -411,6 +458,21 @@ impl Driver {
         work: impl Future<Output = T>,
     ) -> Result<T, Stop> {
         tokio::pin!(work);
+        loop {
+            if let Some(result) = self.poll_once(deadline, phase, work.as_mut()).await? {
+                return Ok(result);
+            }
+        }
+    }
+
+    // Child waits service the same commands as ordinary tools, but recheck
+    // delivery after every mailbox event (including incoming steering).
+    async fn poll_once<T>(
+        &mut self,
+        deadline: Option<Instant>,
+        phase: Phase,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, Stop> {
         let timeout = async {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,
@@ -418,52 +480,181 @@ impl Driver {
             }
         };
         tokio::pin!(timeout);
-        loop {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(Stop::Error(AgentError::Timeout));
-            }
-            tokio::select! {
-                biased;
-                _ = self.agent.cancel.cancelled() => return Err(Stop::Cancel(CancelScope::All)),
-                _ = &mut timeout => return Err(Stop::Error(AgentError::Timeout)),
-                input = receive(&mut self.mail) => match input {
-                    Input::Child(news) => self.child(*news, true),
-                    Input::Command(cmd) => match cmd {
-                        Command::Say { text } => {
-                            self.queue_turn(text, PendingKind::Say);
-                        }
-                        Command::Interject{text} => {
-                            self.steer(text);
-                            // Guidance interrupts generation, never a tool with
-                            // side effects. It lands after the answers either way.
-                            if matches!(phase, Phase::Completion) {
-                                return Err(Stop::Cancel(CancelScope::Round));
-                            }
-                        }
-                        Command::DropQueued { id } => self.drop_queued(id),
-                        Command::Retry => self.queued.push_back(Work::Retry),
-                        Command::Compact { instructions } => {
-                            self.queued.push_back(Work::Compact(instructions));
-                        }
-                        Command::Configure{settings} => self.changes.push(settings),
-                        Command::Cancel{scope} => return Err(Stop::Cancel(scope)),
-                        Command::Shutdown => return Err(Stop::Cancel(CancelScope::All)),
-                    }
-                },
-                value = &mut work => return Ok(value),
-            }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Stop::Error(AgentError::Timeout));
         }
+        tokio::select! {
+            biased;
+            _ = self.agent.cancel.cancelled() => return Err(Stop::Cancel(CancelScope::All)),
+            _ = &mut timeout => return Err(Stop::Error(AgentError::Timeout)),
+            input = receive(&mut self.mail) => match input {
+                Input::Child(news) => self.child(*news, true, matches!(phase, Phase::Children)),
+                Input::Command(cmd) => match cmd {
+                    Command::Say { text } => {
+                        self.queue_turn(text, PendingKind::Say);
+                    }
+                    Command::Interject{text} => {
+                        self.steer(text);
+                        // Guidance interrupts generation, never a tool with
+                        // side effects. It lands after the answers either way.
+                        if matches!(phase, Phase::Completion) {
+                            return Err(Stop::Cancel(CancelScope::Round));
+                        }
+                    }
+                    Command::DropQueued { id } => self.drop_queued(id),
+                    Command::Retry => self.queued.push_back(Work::Retry),
+                    Command::Compact { instructions } => {
+                        self.queued.push_back(Work::Compact(instructions));
+                    }
+                    Command::Configure{settings} => self.changes.push(settings),
+                    Command::Cancel{scope} => return Err(Stop::Cancel(scope)),
+                    Command::Shutdown => return Err(Stop::Cancel(CancelScope::All)),
+                }
+            },
+            value = work => return Ok(Some(value)),
+        }
+        Ok(None)
     }
 
     pub async fn turn(&mut self, text: String) -> Result<Run, Stop> {
-        self.run_turn(Some(text)).await
+        self.run_turn(Some(Message::user(text))).await
     }
 
     async fn retry(&mut self) -> Result<Run, Stop> {
         self.run_turn(None).await
     }
 
-    async fn run_turn(&mut self, text: Option<String>) -> Result<Run, Stop> {
+    fn running_count(&self) -> usize {
+        self.mail
+            .as_ref()
+            .map_or(0, |m| m.supervisor.active_ids().len())
+    }
+
+    fn activity(&self, waiting: bool) {
+        let Some(mail) = &self.mail else { return };
+        let instances = mail.supervisor.live_instances();
+        self.emit(EventKind::SubagentActivity {
+            running: instances.iter().filter(|i| i.running).count(),
+            waiting,
+            instances,
+        });
+    }
+
+    async fn wait_children(
+        &mut self,
+        deadline: Option<Instant>,
+        selected: Option<&[ThreadId]>,
+        all: bool,
+    ) -> Result<String, Stop> {
+        let mut waiting = None;
+        let status = loop {
+            let running = self.mail.as_ref().unwrap().supervisor.active_ids();
+            if !all && self.steering.iter().any(|s| s.id.is_some()) {
+                break "Interrupted by steering; child work continues".into();
+            }
+            if let Some(ids) = selected {
+                if let Some(id) = ids.iter().find(|id| !running.contains(id)) {
+                    let alias = instance::alias(*id);
+                    let state = self
+                        .mail
+                        .as_ref()
+                        .unwrap()
+                        .supervisor
+                        .instances()
+                        .into_iter()
+                        .find(|s| s.id == alias)
+                        .map_or("closed", |s| s.status);
+                    break format!("{alias} is {state}");
+                }
+            } else if running.is_empty() || (!all && !self.steering.is_empty()) {
+                break String::new();
+            }
+            if waiting != Some(running.len()) {
+                self.activity(true);
+                waiting = Some(running.len());
+            }
+            match self
+                .poll_once(deadline, Phase::Children, pending::<()>())
+                .await
+            {
+                Err(Stop::Cancel(CancelScope::Round)) if !all => break "Wait interrupted".into(),
+                Err(Stop::Cancel(CancelScope::Round)) | Ok(_) => (),
+                Err(stop) => return Err(stop),
+            }
+        };
+        if waiting.is_some() {
+            self.activity(false);
+        }
+        Ok(status)
+    }
+
+    async fn delegate(
+        &mut self,
+        call: &ToolCall,
+        deadline: Option<Instant>,
+    ) -> Result<ToolResult, Stop> {
+        use delegation::Response;
+        let supervisor = &self.mail.as_ref().unwrap().supervisor;
+        let result = match supervisor.delegate(call) {
+            Ok(Response::Wait(ids)) => Ok(self.wait_children(deadline, Some(&ids), false).await?),
+            Ok(Response::Spawned(child, name)) => {
+                self.emit(EventKind::ChildSpawned { child });
+                self.activity(false);
+                let id = instance::alias(child);
+                let mut output = ToolOutput::text(format!("Spawned {name} with id {id}"));
+                output.annotation = Some(id);
+                return Ok(ToolResult::ok(&call.id, &call.name, output));
+            }
+            Ok(Response::Closed(child)) => {
+                self.emit(EventKind::ChildStopped { child, error: None });
+                self.activity(false);
+                self.steering.retain(|item| item.child != Some(child));
+                Ok(format!("Closed {}", instance::alias(child)))
+            }
+            Ok(Response::Text(text)) => {
+                self.activity(false);
+                Ok(text)
+            }
+            Err(error) => Err(ToolError::invalid(error)),
+        };
+        Ok(ToolResult::new(
+            &call.id,
+            &call.name,
+            result.map(ToolOutput::text),
+        ))
+    }
+
+    pub(super) async fn observed_turn(
+        &mut self,
+        input: Message,
+        events: tokio::sync::mpsc::UnboundedSender<EventKind>,
+    ) -> Result<Run, Stop> {
+        self.observer = Some(events);
+        self.run_turn(Some(input)).await
+    }
+
+    async fn run_turn(&mut self, input: Option<Message>) -> Result<Run, Stop> {
+        let result = self.turn_inner(input).await;
+        if result.is_err()
+            && let Some(mail) = &self.mail
+            && mail.supervisor.definitions().is_some()
+        {
+            for id in mail.supervisor.active_ids() {
+                if mail.supervisor.close_instance(id) {
+                    self.emit(EventKind::ChildStopped {
+                        child: id,
+                        error: None,
+                    });
+                }
+            }
+            self.activity(false);
+            // Retain user steering, never enqueue undelivered child reports as a new turn.
+            self.steering.retain(|s| s.id.is_some());
+        }
+        result
+    }
+
+    async fn turn_inner(&mut self, input: Option<Message>) -> Result<Run, Stop> {
         let limits = self.agent.limits;
         let deadline = limits
             .max_duration
@@ -474,9 +665,9 @@ impl Driver {
                 .map_err(Stop::Error)?;
         }
         let turn_start = self.agent.history.len();
-        let resume = text.is_none();
-        if let Some(text) = text {
-            self.commit(Message::user(text));
+        let resume = input.is_none();
+        if let Some(message) = input {
+            self.commit(message);
         }
         let mut rounds = 0u32;
         loop {
@@ -485,6 +676,12 @@ impl Driver {
             } else {
                 RoundMode::Normal
             };
+            if mode == RoundMode::Finish && self.running_count() > 0 {
+                self.wait_children(deadline, None, true).await?;
+                for message in self.drain_steering() {
+                    self.commit(message);
+                }
+            }
             rounds = rounds.saturating_add(1);
             let step = self
                 .round(
@@ -497,6 +694,13 @@ impl Driver {
                 .await;
             self.flush_changes();
             match step {
+                Ok(step)
+                    if step.is_finished()
+                        && self.steering.is_empty()
+                        && self.running_count() > 0 =>
+                {
+                    self.wait_children(deadline, None, false).await?;
+                }
                 Ok(step) if step.is_finished() && self.steering.is_empty() => {
                     return Ok(Run {
                         messages: self.agent.history.clone(),
@@ -509,8 +713,8 @@ impl Driver {
                 Ok(_) | Err(Stop::Cancel(CancelScope::Round)) => (),
                 Err(stop) => return Err(stop),
             }
-            for text in self.drain_steering() {
-                self.commit(Message::user(text));
+            for message in self.drain_steering() {
+                self.commit(message);
             }
         }
     }
@@ -526,9 +730,17 @@ impl Driver {
             )
             .map_err(Stop::Error)?;
         cait_core::check(&messages).map_err(|error| Stop::Error(error.into()))?;
+        let mut tools = self.agent.tools.specs();
+        if let Some(roles) = self
+            .mail
+            .as_ref()
+            .and_then(|m| m.supervisor.advertised_roles())
+        {
+            tools.extend(delegation::specs(&roles, self.agent.worker_tools));
+        }
         Ok(CompletionRequest {
             messages,
-            tools: self.agent.tools.specs(),
+            tools,
             ..self.agent.request.clone()
         })
     }
@@ -683,8 +895,7 @@ impl Driver {
                 }
                 request.messages.push(Arc::new(Message::user(resume)));
             }
-            for text in self.drain_steering() {
-                let message = Message::user(text);
+            for message in self.drain_steering() {
                 request.messages.push(Arc::new(message.clone()));
                 self.commit(message);
             }
@@ -795,10 +1006,33 @@ impl Driver {
             let mut result = if stop.is_some() {
                 cancelled()
             } else {
-                match self
-                    .wait(deadline, Phase::Tool, tools.execute(call, &ctx))
-                    .await
+                let result = if self.agent.worker_tools && delegation::worker_tool(&call.name) {
+                    if self
+                        .mail
+                        .as_ref()
+                        .is_some_and(|m| m.supervisor.advertised_roles().is_some())
+                    {
+                        self.delegate(call, deadline).await
+                    } else {
+                        Ok(ToolResult::new(
+                            &call.id,
+                            &call.name,
+                            Err(ToolError::invalid("workers disabled")),
+                        ))
+                    }
+                } else if !self.agent.worker_tools
+                    && delegation::reserved(&call.name)
+                    && self
+                        .mail
+                        .as_ref()
+                        .is_some_and(|m| m.supervisor.definitions().is_some())
                 {
+                    self.delegate(call, deadline).await
+                } else {
+                    self.wait(deadline, Phase::Tool, tools.execute(call, &ctx))
+                        .await
+                };
+                match result {
                     Ok(result) => result,
                     Err(reason) => {
                         ctx.cancel.cancel();

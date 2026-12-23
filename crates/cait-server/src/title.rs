@@ -106,7 +106,7 @@ fn shorten(text: &str, limit: usize) -> String {
 pub(crate) fn generate(history: &[Message]) -> Option<String> {
     let mut prompts = history
         .iter()
-        .filter(|message| message.role == Role::User)
+        .filter(|message| message.role == Role::User && !message.subagent_report)
         .filter_map(topic);
     let first = prompts.next()?;
     let latest = prompts.rev().find(|text| {

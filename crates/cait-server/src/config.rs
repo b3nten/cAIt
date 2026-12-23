@@ -22,7 +22,7 @@ pub enum TitleModel {
 }
 
 /// A provider and model named in configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NamedModel {
     pub provider: String,
     pub model: String,
@@ -49,6 +49,12 @@ pub struct Config {
     pub max_turns: Option<u32>,
     /// Maximum wall-clock seconds one turn may take. `None` means no limit.
     pub max_duration: Option<u64>,
+    /// Maximum number of active children per thread. Idle conversations do not count.
+    #[serde(alias = "max_subagents")]
+    pub max_workers: usize,
+    /// Permit generic turns with `SandboxMode::Unsandboxed` to run Bash on the
+    /// host. Disabled by default; calls still require approval when gated.
+    pub allow_unsandboxed_turns: bool,
 }
 
 impl Default for Config {
@@ -64,6 +70,8 @@ impl Default for Config {
             host_commands: BTreeMap::new(),
             max_turns: None,
             max_duration: None,
+            max_workers: 6,
+            allow_unsandboxed_turns: false,
         }
     }
 }

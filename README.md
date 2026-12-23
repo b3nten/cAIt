@@ -17,7 +17,7 @@ Pick the smallest layer that owns the work you need. Only the server needs a run
 
 ## Try it
 
-`cait chat` and `cait provider` start the local server when necessary. Register a provider using its models.dev ID. Enter the key at the hidden prompt, not on the command line.
+`cait chat` and `cait provider` start the local server when necessary. Running `cait` with no subcommand is an alias for `cait chat`. Register a provider using its models.dev ID. Enter the key at the hidden prompt, not on the command line.
 
 ```sh
 cargo run -- provider add deepseek
@@ -28,14 +28,14 @@ cargo run -- chat --provider deepseek --model deepseek-flash --reasoning high
 
 Choose a current model ID from the list. `--catalog-only` refreshes the catalog without replacing credentials. For automation use `--key-stdin` with a pipe from a secret manager. Provider registration requires network access to models.dev; the server caches model IDs and available context limits in SQLite for offline use. Chat shows the latest request’s context usage as a percentage of the model’s context limit when the limit is available, falling back to the raw token total otherwise. Registered secrets are stored in the server account's OS keychain, not SQLite or `config.ron`. Catalog availability does not imply adapter support or access to a model.
 
-`provider models` and the `/model` picker show non-deprecated agent models with confirmed text input, text output, tool calling and reasoning. `cait provider models mistral --details` shows limits and capabilities; add `--all` to include the rest of the catalog. Manually selected text models without reasoning are allowed. Models known to lack tool calling are for completions (`ask --server --model ...`), not agent sessions. Models with incomplete metadata remain explicitly selectable. Refresh older registrations with `cait provider add <id> --catalog-only` to populate the new metadata without changing credentials.
+`provider models` and the `/model` picker show non-deprecated agent models with confirmed text input, text output, tool calling and reasoning. `cait provider models mistral --details` shows limits and capabilities; add `--all` to include the rest of the catalog. Manually selected text models without reasoning are allowed. Models known to lack tool calling are for raw completions, not agent sessions or `cait ask`. Models with incomplete metadata remain explicitly selectable. Refresh older registrations with `cait provider add <id> --catalog-only` to populate the new metadata without changing credentials.
 
 Both `cait provider add` and `/provider add` accept only the supported providers below, including when using `--catalog-only`. In chat, type `/provider add mistral` and press Enter, then paste the key **only in the masked prompt**. `/provider add codex` opens browser sign-in instead. Use `/provider add` without an ID for a searchable picker. Registration doesn’t switch the active model; use `/model` to choose one.
 
-| Provider ID | Protocol | Direct `cait ask` credential |
+| Provider ID | Protocol | Direct library credential |
 |---|---|---|
 | `openai` | Responses | `OPENAI_API_KEY` |
-| `codex` | Responses (ChatGPT subscription) | Use `--server` after sign-in |
+| `codex` | Responses (ChatGPT subscription) | Server only, after sign-in |
 | `mistral` | Chat Completions | `MISTRAL_API_KEY` |
 | `deepseek` | Chat Completions | `DEEPSEEK_API_KEY` |
 | `openrouter` | Chat Completions | `OPENROUTER_API_KEY` or `OPEN_ROUTER_API_KEY` |
@@ -56,9 +56,9 @@ CAIT_LIVE_PROVIDER=mistral CAIT_LIVE_MODEL=mistral-small-latest \
 
 ### Chat controls
 
-Run `cait chat -n` in the project directory to open a new session with an empty composer. Use `cait chat -n "Review my changes"` to prefill the composer. Edit the draft or press Enter to send it.
+Run `cait -n` (or `cait chat -n`) in the project directory to open a new session with an empty composer. Use `cait -n "Review my changes"` to prefill the composer. Edit the draft or press Enter to send it.
 
-Run `cait chat` without `-n` to open the session list. The session list shows only sessions in the current workspace. Use `/workspaces` or click the yellow path in the header to switch workspaces. Up/Down selects a session, and Enter or Right opens its main thread. Left with an empty draft or `/back` returns to the list. Use `/new` to start a session in the active directory, or `/new Release notes` to give it a title instead of using automatic naming. Press X or D to delete the selected session and all its threads. Confirm with Y or cancel with N or Esc.
+Run `cait chat` without `-n` to open the session list. The session list shows only sessions in the current workspace. Use `/workspaces` or click `✦ Cait` in the header to switch workspaces. Up/Down selects a session, and Enter or Right opens its main thread. Left with an empty draft or `/back` returns to the list. Use `/new` to start a session in the active directory, or `/new Release notes` to give it a title instead of using automatic naming. Press X or D to delete the selected session and all its threads. Confirm with Y or cancel with N or Esc.
 
 Each session has a main thread whose title appears in the session list. `/threads` opens the thread picker. Choose **+ New thread** for an empty conversation, Enter to switch, Ctrl-P to make the selection main, or Ctrl-D and then Y to delete it. Close other attachments and finish or cancel running work before deleting a thread. Deleting the main thread promotes the oldest remaining thread. Deleting the last thread leaves an empty session named `New session`.
 
@@ -79,18 +79,20 @@ New threads, forks and sessions start with an empty composer. Switching back res
 | `hello /title Fix /model selection` | Rename the active thread to `Fix /model selection` and keep `hello` unsent. |
 | `/dump logs.ron` | Save the current thread snapshot, including full history and tool results, as readable RON. Use a new file in an existing workspace directory. Check for sensitive content before sharing. |
 | `/compact Ignore the foo directory and keep the migration decisions` | Guide this checkpoint without sending a new chat message. |
-| `hello /reasoning xhigh` | Set maximum effort and keep `hello` unsent. A positive token budget also works. |
-| `hello /reasoning baz` | Show a validation error without sending anything. |
+| `hello /worker none` | Disable delegation and keep `hello` unsent. |
+| `hello /worker deepseek:deepseek-flash` | Select a worker independently of the main model. |
 | `/provider add mistral` | Add or replace the key from a masked prompt. Esc cancels before submission. |
 | `/provider add mistral --catalog-only` | Refresh the model catalog without replacing credentials. |
 | `hello /model deepseek:deepseek-flash` | Check the model with the server, then switch. Omit the provider to use the current one. |
 | `hello /back baz` | Send the whole message because `/back` takes no arguments. |
 
-Bare `/model` and `/reasoning` open their pickers. Unknown commands, paths, pasted commands and commands inside Markdown code are ordinary text. Type `\/title` to send a literal `/title`. Commands do not chain: an argument-taking command consumes the rest of the line.
+Use `/theme` to choose **Heavenly Garden** (default), **Rose Cathedral**, or **Celestial Dream**. The terminal background stays unchanged. Cait saves the selection locally in `theme` in its config directory.
+
+Bare `/model` and `/worker` open the model and reasoning pickers. Each model appears as `provider • model` using the last segment of its ID; the full ID is still searchable. `/workers` shows running and idle workers in a thread. Unknown commands, paths, pasted commands and commands inside Markdown code are ordinary text. Type `\/title` to send a literal `/title`. Commands do not chain: an argument-taking command consumes the rest of the line.
 
 `/workspaces`, `/sessions`, `/threads` and `/new` organize conversations. `/auto-approve` toggles automatic approval for this session, or for the next new session when used on the list. It starts **off**. Run `/auto-approve` again, or click the label in the header, to turn it off immediately. When on, approval-gated calls are sent to a reviewer model: it can allow the call, ask you explicitly (showing its reason), or deny it. Reviewer failures or malformed answers fall back to asking you.
 
-Tool calls and reasoning start collapsed. Each tool row stays on one line: a colored status symbol (`…` running or pending, `?` auto-approving, `✓` complete, `✗` failed, denied or cancelled), the tool name, and a dimmed preview of its target or command separated by `•`. Reasoning rows show `… computing` while active and `✓ computing` once committed. Compaction has the same lifecycle style: a `… compact` row while running becomes `✓ compact` or `✗ compact`, with `/compact` instructions available when expanded. `/status` shows a pending status row until the report replaces it. Click a tool or compaction row to show its details. Click `… computing` or `✓ computing` to see up to 10 lines of reasoning. Use the mouse wheel over the reasoning to scroll through it. At either end, the wheel scrolls the chat. Click anywhere in an expanded entry to collapse it.
+Tool calls and reasoning start collapsed. Each tool row stays on one line: a colored status symbol (`✧` running or pending, `◇` under approval review, `✦` complete, `✕` failed, denied or cancelled), the tool name, and a preview of its target or command. Expanding a tool hides the preview and shows the details below its name. Reasoning rows show `☾ computing` while active and `✦ computing` once committed. Compaction has the same lifecycle style: a `✧ compact` row while running becomes `✦ compact` or `✕ compact`, with `/compact` instructions available when expanded. `/status` shows a pending status row until the report replaces it. Click a tool or compaction row to show its details. Click `☾ computing` or `✦ computing` to see up to 10 lines of reasoning. Use the mouse wheel over the reasoning to scroll through it. At either end, the wheel scrolls the chat. Click anywhere in an expanded entry to collapse it.
 
 The thread's SQLite history is one ordered stream of messages and items: compaction start/end records, model configuration changes and `/status` request/report records. The model only sees the message projection; items never enter a completion request or count towards context. Model and reasoning changes appear as notices rather than transcript rows. Turn lifecycle and the latest outcome are lightweight thread state used for `/retry`, not transcript items. Forks copy the item stream and keep the last outcome, but clear any active turn.
 
@@ -104,17 +106,56 @@ Queued and steering messages appear in a strip above the notice and composer. Cl
 
 Enter submits. Ctrl-J inserts a newline. Select text with Shift and arrows or drag with the mouse. Pastes of four or more lines or over 1,024 bytes display as compact placeholders and expand when sent. Ctrl-C copies selected text while idle; during a turn it first cancels the turn with Ctrl-C again to quit. Ctrl-X cuts, Ctrl-V pastes and Ctrl-Z undoes. Esc cancels an active turn, `/reconnect` reattaches, and Ctrl-Q leaves chat immediately without stopping the server.
 
-### Direct completions
+### Ask one question
 
-`cait ask` without `--server` and the calendar example use local provider environment variables, not the server keychain. The default is `DEEPSEEK_API_KEY`. Direct and server-backed completions use the same streaming API.
+`cait ask` runs one agent turn through the local server, starting it if necessary. Register a provider first, then choose a model and reasoning level in the terminal picker. Enter saves the selection to `ask.ron` in Cait’s config directory; Esc cancels. Ask never inherits chat preferences or falls back to environment credentials.
 
 ```sh
-cargo run -- ask 'Summarize how a Rust future works'
-cargo run -p cait-agent --example calendar
-cargo run -- server up
-cargo run -- ask --server 'Summarize how a Rust future works'
-cargo run -- server down
+cait ask --configure
+cait ask 'Where do we validate credentials?'
+git diff | cait ask 'Write a commit message' > message.txt
+printf 'Explain Rust futures' | cait ask
 ```
+
+Piped text follows the instruction after a blank line, or supplies the entire prompt. Only the final answer goes to stdout, never drafts, tool output or usage. Errors go to stderr. No thread, workspace registration or conversation history is saved. The client loads `ask.md` on each invocation.
+
+Ask uses the current directory as its workspace. It can read files, run Bash with a read-only workspace and private writable scratch, fetch public URLs and search the web when DeepSeek is registered. Bash itself has no network access. Workspace content may be sent to your model. Run from a project directory, not a parent of the server’s config directory.
+
+`--unsandboxed` requests host Bash for that invocation. This can change files, access secrets and use the network. It requires `allow_unsandboxed_turns: true` in the server’s `config.ron` and a restart. This permission applies to **all authenticated turn clients**. Web and host calls undergo automatic review; requests that require human approval are denied, not left waiting on stdin.
+
+### Server client API
+
+The three entry points share a `ModelConfig`. A completion runs one inference, a turn runs an agent loop without a session, and a session persists a conversation.
+
+```rust
+use cait_client::{Client, Completion, ModelConfig, TurnRequest, TurnTool, WorkspaceConfig};
+use cait_core::{CompletionRequest, Message, Reasoning};
+
+let client = Client::local()?;
+let model = ModelConfig::new("deepseek", "deepseek-flash").with_reasoning(Reasoning::Low);
+
+let completion = Completion::new(model.clone(), CompletionRequest::user("Explain futures"));
+let answer = client.completion(completion).await?.finish().await?;
+
+let mut turn = TurnRequest::new(model.clone(), Message::user("Explain this project"));
+turn.workspace = Some(WorkspaceConfig::read_only(std::env::current_dir()?));
+turn.tools = vec![TurnTool::Read, TurnTool::Bash];
+turn.limits.max_rounds = Some(8);
+let result = client.turn(turn).await?.finish().await?;
+
+let mut session = client.session(model).await?;
+session.say("Let's plan a refactor").await?;
+```
+
+`Completion::new` respects an explicit request reasoning setting over the model preference. `client.model(provider, name)` remains the `Model` adapter. For a custom system prompt or worker, pass `SessionOptions::from(model)` with the additional fields set to `client.session(...)`. `client.create(options)` remains an alias.
+
+### Stateless turns
+
+The authenticated `POST /v3/turns` endpoint streams server-sent events. `TurnRequest::new` starts with no tools and **no workspace access**. `workspace: None` never inherits a server directory. File tools and Bash require an explicit absolute directory via `WorkspaceConfig::read_only`, `::writable` or `::unsandboxed`. The workspace is not registered. Server restrictions still apply.
+
+Supply optional system text, prior messages and server-provided `TurnTool` values. `request.limits.max_rounds` and `request.limits.timeout_seconds` default to 32 tool rounds and 600 seconds; tighter server limits apply. The workspace and limits fields are now nested on the wire. Restart the server after upgrading the client.
+
+Read progress with `next()` or call `finish().await?` directly. `finish` consumes remaining events and returns the final `answer`, new `messages` (including input and tool results), and aggregate assistant `usage`. Append `messages` to your own history to continue. Dropping the stream cancels execution.
 
 ## Embed an agent
 
@@ -122,7 +163,7 @@ The [calendar example](crates/cait-agent/examples/calendar.rs) captures applicat
 
 `Agent::run(prompt)` and spawned conversations allow 1,024 rounds per turn by default. If the model still needs another round, Cait asks for a final answer without tools, including any unfinished work. `Run::rounds` includes this extra request. The separate 10-minute timeout covers the entire turn. Use `AgentBuilder::limits` to change either default; `None` removes the limit. The server defaults both limits to unlimited and reads them from `max_turns` (rounds per turn) and `max_duration` (seconds) in `config.ron`.
 
-`agent.spawn()` returns a conversation handle. Use `say` to queue a turn, `interject` to steer, `drop_queued` to remove a pending message by its `QueueId`, `retry` to resume the last interrupted turn, and `next` to read ordered events. `EventKind::QueueUpdated` carries the current pending list and `EventKind::TurnFinished` reports each turn's outcome. Persist committed messages, not streaming deltas. Children only receive tools explicitly named in `SpawnSpec::with_tools`.
+`agent.spawn()` returns a conversation handle. Use `say` to queue a turn, `interject` to steer, `drop_queued` to remove a pending message by its `QueueId`, `retry` to resume the last interrupted turn, and `next` to read ordered events. `EventKind::QueueUpdated` carries the current pending list and `EventKind::TurnFinished` reports each turn's outcome. Persist committed messages, not streaming deltas. The low-level `Supervisor::spawn` only grants tools explicitly named in `SpawnSpec::with_tools`. For named delegation, pass definitions such as `Subagent::new("reviewer").description("Review changes").prompt("Find regressions").tools(["read"])` to `AgentBuilder::subagents`, then use `try_build()?.spawn()`. The optional `.model(...)` takes an `Arc<dyn Model>`. Delegation tools require the live thread mailbox; `step` and `run` do not advertise them.
 
 Use `handle.compact("")` for a general checkpoint or `handle.compact("Keep the failing test names")` to add instructions. Remote sessions expose the same method asynchronously. Compaction and configuration are recorded in the same unified `History` as committed messages: persist `HistoryItem::Message` / `EventKind::Committed`, `HistoryItem::Compaction` / `EventKind::CompactionStarted` and `CompactionEnded`, and `HistoryItem::Configured` / `EventKind::Configured`. `Checkpoint::covered_messages` is an absolute count from the beginning of the model-message projection, not a delta. `History::latest_checkpoint` derives the active checkpoint from the latest completed compaction record. Restore with `agent.with_transcript(history)` or `agent.with_history(messages).with_checkpoint(checkpoint)`. `Run` returns both the full messages and the unified `history`.
 
@@ -169,15 +210,15 @@ let coding_tools = cait_tools::coding(workspace)?;
 
 `coding` also grants Bash. This lets the model modify or delete project files, including repository configuration. Review changes before running anything from that directory outside confinement. The standalone `cait_tools::bash` tool has no unsandboxed or background mode; the server wraps it with the unified `bash` tool that can request unsandboxed execution through approval. Calls default to 120 seconds and 40,000 captured bytes, with ceilings of 600 seconds and 1,000,000 bytes. Use `files` when a shell is unnecessary.
 
-The shell uses `/usr/bin/sandbox-exec` on macOS and `/usr/bin/bwrap` on Linux. Linux requires Bubblewrap with `--bind-fd` and `--disable-userns`, working user namespaces, and kernel support for the descriptor and syscall restrictions. If the launcher or a required restriction is unavailable, the call fails rather than running directly. Other platforms do not offer Bash.
+The shell uses `/usr/bin/sandbox-exec` on macOS and `/usr/bin/bwrap` on Linux. Linux requires Bubblewrap with `--bind-fd`, `--ro-bind-fd` (read-only turns) and `--disable-userns`, working user namespaces, and kernel support for the descriptor and syscall restrictions. If the launcher or a required restriction is unavailable, the call fails rather than running directly. Other platforms do not offer Bash.
 
-Each sandboxed command gets a private temporary directory, a minimal environment, no inherited standard input and no network access. Common toolchains and build inputs are visible read-only: Rust (`~/.cargo/bin`, `~/.rustup` and the Cargo registry/git caches), plus present system/compiler locations such as `/opt/homebrew`, `/usr/local`, `/Library/Developer/CommandLineTools` or Xcode, `/usr/include`, and Linux `/usr`, `/bin`, `/lib`, `/etc/ld.so.cache` and `/etc/alternatives`. `HOME` and a writable `CARGO_HOME` point into the private temporary directory so builds do not write to the host home or caches. Credentials, the rest of the home directory, other caches and environment variables remain hidden. The sandbox limits elapsed time and captured output, not memory, disk usage or process count. It is not a VM. Run `cargo test -p cait-sandbox` on each deployment host to verify its local confinement behavior.
+Each sandboxed command gets a private temporary directory, a minimal environment, no inherited standard input and no network access. Common toolchains and build inputs are visible read-only: Rust (`~/.cargo/bin`, `~/.rustup` and the Cargo registry/git caches), plus present system/compiler locations such as `/opt/homebrew`, `/usr/local`, `/Library/Developer/CommandLineTools` or Xcode, `/usr/include`, and Linux `/usr`, `/bin`, `/lib`, `/etc/ld.so.cache` and `/etc/alternatives`. `HOME` and `TMPDIR` point to the same fresh scratch directory **per Bash call**, not per thread or agent. On macOS its path changes (`/private/tmp/...`); on Linux a new private filesystem is mounted at `/tmp` for each call. `CARGO_HOME` is inside that scratch directory. Home configuration, temporary files and writable caches disappear between calls, even for the same agent. Use the workspace for files that must persist, or run dependent steps together in one call. Credentials, the rest of the home directory, other caches and environment variables remain hidden. The sandbox limits elapsed time and captured output, not memory, disk usage or process count. It is not a VM. Run `cargo test -p cait-sandbox` on each deployment host to verify its local confinement behavior.
 
 ## Server boundaries
 
-The local server uses HTTP for resource operations, SSE for completions and WebSockets for live threads. It binds to IPv4 loopback. Authentication is not encryption: do not expose the port to the network. All authenticated clients share access. Keep `storage/server.ron` private; it contains the local authentication secret. Restart the server after upgrading so the client can find the file in its new location.
+The local server uses HTTP for resource operations, SSE for completions and turns and WebSockets for live threads. It binds to IPv4 loopback. Authentication is not encryption: do not expose the port to the network. All authenticated clients share access. Keep `storage/server.ron` private; it contains the local authentication secret. Restart the server after upgrading so the client can find the file in its new location.
 
-Under `$XDG_CONFIG_HOME/cait` or `~/.config/cait`, `storage/cait.sqlite3` holds provider registrations, keychain account references, cached model metadata, workspaces, sessions, auto-approval settings, thread settings, unified history items and turn status. This database is not encrypted. Provider updates write only to SQLite and the OS keychain. On first initialization the server imports legacy `sessions/*.json` transactionally and leaves the original files as backups. Upgrading preserves existing file data but removes access to legacy assets through the chat and API. Old unbound workspaces stay unbound. All prior approval modes, including read-only, become **auto-approval off**. This allows workspace changes without prompting but does not carry over grants for host access. Existing sessions keep their previous main thread (lowest ID), title and title lock. Other existing threads get independent, editable names. Restart the server after upgrading: the client and server must both use protocol v9.
+Under `$XDG_CONFIG_HOME/cait` or `~/.config/cait`, `storage/cait.sqlite3` holds provider registrations, keychain account references, cached model metadata, workspaces, sessions, auto-approval settings, thread settings, unified history items and turn status. This database is not encrypted. Provider updates write only to SQLite and the OS keychain. On first initialization the server imports legacy `sessions/*.json` transactionally and leaves the original files as backups. Upgrading preserves existing file data but removes access to legacy assets through the chat and API. Old unbound workspaces stay unbound. All prior approval modes, including read-only, become **auto-approval off**. This allows workspace changes without prompting but does not carry over grants for host access. Existing sessions keep their previous main thread (lowest ID), title and title lock. Other existing threads get independent, editable names. Restart the server after upgrading: the client and server must both use protocol v13.
 
 The CLI server binds tools to each session's canonical workspace directory, never the daemon's working directory. Different paths resolving to the same directory share one workspace. Use a project directory separate from server configuration and storage. Embedders opt in via `with_configured_workspace()`. Legacy unbound sessions have no tools unless a fallback `read_only_workspace` or `coding_workspace` is configured.
 
@@ -207,6 +248,20 @@ Example `config.ron` with a separate title model, reviewer and optional host com
 `prompt.md` in the config directory replaces the system prompt for `cait chat`, and `ask.md` replaces the shorter one `cait ask` uses. Without them Cait uses its built-in prompts. An empty file means a deliberately blank prompt; a file that exists but cannot be read is an error rather than a silent fallback. A system prompt set by an API client (`SessionOptions.system`) wins over `prompt.md`.
 
 A chat system prompt ends with a machine-written `<environment>` block naming the current UTC time and the model, rendered when the thread opens. While the thread lives, the model is kept current by the same `<environment>` block, added to the first request of a turn and only when the time or the model has changed since the model was last told. Neither copy is written to the history: the transcript and SQLite hold only what the user and the model said. Editing `prompt.md` affects the next thread opened, not a thread already running.
+
+### Workers
+
+The model is who you talk to. The optional worker is who it can delegate to. Click either field in the header or use `/model` and `/worker`. Both pickers open on the current selection. Type to filter, use ↑/↓ to select, ←/→ to cycle through supported reasoning levels, Ctrl-B for a token budget where supported, Enter to apply, and Esc to cancel. `default` leaves reasoning to that provider; it is not the same as `off`.
+
+**None** is the first entry in `/worker` and the initial setting. Choose it or type `/worker none` to disable delegation. There is no inherit mode. You can deliberately select the same provider and model for both, with independent reasoning settings. The configured worker is used for every new worker instance; changing it never changes existing instances or the main model. Turning workers off removes the delegation tools and does not interrupt outstanding work.
+
+**Favourites** are global. Ctrl-F saves the highlighted provider, model and reasoning, updates a favourite if its effort changed, or removes a matching favourite. They appear first in both pickers (below None for workers). Applying a different effort with Enter does not modify your favourite. Matching model names from different providers remain distinct.
+
+**On the session list**, changes set the defaults for new sessions, saved in SQLite across launches. CLI model and reasoning overrides take precedence at startup. **Inside a thread**, changes apply only to that thread. `/new` uses the new-session defaults, a sibling created via `/threads` starts with the active thread’s settings, and `/fork` copies the saved settings along with history, not running workers. Returning to the session list restores the defaults.
+
+The transcript shows `delegate`, `follow_up` and `close`, but only shows `workers`, `inspect` and `wait_for` if they fail. `/workers` shows live and idle workers, their tasks and queued follow-ups. Select one with ↑/↓ and use Ctrl-X to stop it. Esc or `/back` returns to chat. The header shows when the parent is waiting. Steering interrupts a wait immediately without stopping workers; cancelling the turn stops its outstanding delegated work. A turn cannot finish successfully until worker reports have been delivered and the parent has responded. Idle conversations remain available for follow-up until closed or the live thread is torn down.
+
+Workers share the workspace, ordinary tools, instructions and approval policy but have separate histories and cannot delegate. A worker may send task text, instructions and tool results to a different provider. Worker requests may incur charges. `max_workers` in `config.ron` limits concurrent work (default 6). The application no longer loads `agents/*.ron` or uses saved role selections. Existing files are left untouched and old threads open with workers off. The embedded `cait-agent` API still supports named subagent roles.
 
 ### Skills
 

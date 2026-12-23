@@ -1,3 +1,5 @@
+mod subagents;
+
 use super::*;
 use cait_core::{
     Script, ScriptedModel, ToolCall, ToolContext, ToolOutput, ToolResult, ToolSpec, check,

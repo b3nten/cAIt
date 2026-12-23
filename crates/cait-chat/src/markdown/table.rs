@@ -5,7 +5,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use super::{DIM, INK, Prefix, Row};
+use super::{Prefix, Row, dim, ink};
 
 pub(super) fn render(
     lines: &mut Vec<Line<'static>>,
@@ -30,7 +30,7 @@ pub(super) fn render(
             text.push_str(&"─".repeat(size + 2));
         }
         text.push(right);
-        text.fg(DIM)
+        text.fg(dim())
     };
     for (index, row) in cells.chunks_mut(count).enumerate() {
         let mut rule = prefix.line(width);
@@ -51,7 +51,7 @@ pub(super) fn render(
         }
         for _ in 0..height {
             let mut line = prefix.line(width);
-            line.push_span("│".fg(DIM));
+            line.push_span("│".fg(dim()));
             for ((parts, &size), alignment) in wrapped.iter_mut().zip(&widths).zip(columns) {
                 let part = parts.next().unwrap_or_default();
                 let space = size.saturating_sub(part.width());
@@ -63,7 +63,7 @@ pub(super) fn render(
                 line.push_span(" ".repeat(1 + left));
                 line.spans.extend(part.spans);
                 line.push_span(" ".repeat(1 + space - left));
-                line.push_span("│".fg(DIM));
+                line.push_span("│".fg(dim()));
             }
             lines.push(line);
         }
@@ -107,7 +107,7 @@ fn stacked(
     let (headers, body) = cells.split_at_mut(count);
     for (i, header) in headers.iter_mut().enumerate() {
         if header.text.is_empty() {
-            header.push(&format!("Column {}", i + 1), Style::new().fg(INK).bold());
+            header.push(&format!("Column {}", i + 1), Style::new().fg(ink()).bold());
         }
         if body.is_empty() {
             header.flush(lines, width, prefix);
@@ -122,7 +122,7 @@ fn stacked(
             field.append(header);
             field.push(
                 if cell.text.is_empty() { ":" } else { ": " },
-                Style::new().fg(DIM),
+                Style::new().fg(dim()),
             );
             field.append(cell);
             field.flush(lines, width, prefix);

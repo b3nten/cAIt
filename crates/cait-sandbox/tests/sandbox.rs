@@ -51,6 +51,54 @@ async fn confines_paths_environment_and_input() {
 }
 
 #[tokio::test]
+async fn read_only_workspace_stays_unchanged_while_scratch_is_writable() {
+    let (tmp, sandbox) = fixture();
+    let root = tmp.path().join("work (\"test\")");
+    fs::write(root.join("sub/existing"), "original").unwrap();
+    let sandbox = sandbox.read_only();
+    let out = sandbox
+        .run(
+            r#"
+        set -e
+        cat existing
+        mkdir -p "$TMPDIR/sub" "$CARGO_HOME"
+        echo scratch > "$TMPDIR/owned"
+        echo home > "$HOME/home"
+        echo cargo > "$CARGO_HOME/cache"
+        if (echo bad > existing) 2>/dev/null; then exit 10; fi
+        if (echo bad > created) 2>/dev/null; then exit 11; fi
+        if (echo bad > ../created) 2>/dev/null; then exit 12; fi
+        if (mkdir newdir) 2>/dev/null; then exit 13; fi
+        if (rm existing) 2>/dev/null; then exit 14; fi
+        if (mv existing moved) 2>/dev/null; then exit 15; fi
+        if (ln existing link) 2>/dev/null; then exit 16; fi
+        if (chmod 000 existing) 2>/dev/null; then exit 17; fi
+        printf 'scratch'
+        "#,
+            "sub",
+            LIMIT,
+            4096,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{}", out.text);
+    assert_eq!(out.text, "originalscratch");
+    assert_eq!(
+        fs::read_to_string(root.join("sub/existing")).unwrap(),
+        "original"
+    );
+    for path in [
+        root.join("created"),
+        root.join("sub/created"),
+        root.join("sub/newdir"),
+        root.join("sub/moved"),
+        root.join("sub/link"),
+    ] {
+        assert!(!path.exists(), "{} should not exist", path.display());
+    }
+}
+
+#[tokio::test]
 async fn configured_read_paths_are_visible_on_path_and_stay_read_only() {
     let (tmp, _) = fixture();
     let sandbox = Sandbox::new(tmp.path().join("work (\"test\")")).unwrap();

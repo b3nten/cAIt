@@ -532,9 +532,11 @@ dependencies = [
  "cait-providers",
  "cait-server",
  "clap",
- "futures-util",
  "libc",
+ "ron",
  "rpassword",
+ "tempfile",
+ "time",
  "tokio",
 ]
 
@@ -576,6 +578,7 @@ dependencies = [
  "cait-auth",
  "cait-client",
  "cait-core",
+ "cait-protocol",
  "cait-server",
  "crossterm",
  "futures-util",

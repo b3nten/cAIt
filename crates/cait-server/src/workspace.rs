@@ -34,6 +34,15 @@ impl Workspaces {
             .as_deref()
             .or(self.read_only_root.as_deref())
     }
+
+    /// Whether a requested workspace overlaps the configured read-only root.
+    /// Overlap in either direction is enough: a writable parent could modify
+    /// the protected tree.
+    pub(crate) fn is_read_only_root(&self, path: &Path) -> bool {
+        self.read_only_root
+            .as_deref()
+            .is_some_and(|root| path.starts_with(root) || root.starts_with(path))
+    }
 }
 
 impl WorkspaceTools {
@@ -152,11 +161,10 @@ impl Server {
         }
         // Confinement applies to a whole tree. A writable parent would let
         // Bash modify the protected directory just as a writable child would.
-        if let Some(root) = self
+        if self
             .workspaces
             .as_ref()
-            .and_then(|roots| roots.read_only_root.as_deref())
-            && (directory.starts_with(root) || root.starts_with(directory))
+            .is_some_and(|roots| roots.is_read_only_root(directory))
         {
             return self.read_only(workspace);
         }

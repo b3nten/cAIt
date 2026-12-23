@@ -93,6 +93,8 @@ pub struct PendingMessage {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsChange {
+    /// A model switch applies both settings. None for reasoning on a
+    /// switch means use the new provider's default.
     pub model: Option<String>,
     pub reasoning: Option<Reasoning>,
 }
@@ -135,6 +137,18 @@ impl Event {
     pub fn new(thread: ThreadId, kind: EventKind) -> Self {
         Self { thread, kind }
     }
+}
+
+/// Live status only. No child messages, tool output or configuration prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentInstance {
+    pub id: String,
+    pub role: String,
+    #[serde(default)]
+    pub model: String,
+    pub task: String,
+    pub running: bool,
+    pub queued: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,6 +205,13 @@ pub enum EventKind {
     },
     ConfigureFailed {
         reason: String,
+    },
+    /// Live state only. Waiting for children is part of the active turn.
+    SubagentActivity {
+        running: usize,
+        waiting: bool,
+        #[serde(default)]
+        instances: Vec<SubagentInstance>,
     },
     ChildSpawned {
         child: ThreadId,

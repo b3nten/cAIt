@@ -130,10 +130,14 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(C
             cmd.arg("--ro-bind").arg(git).arg("/tmp/.cargo/git");
         }
     }
-    cmd.arg("--bind-fd")
-        .arg(&root_fd.to_string())
-        .arg("/workspace")
-        .arg("--remount-ro")
+    cmd.arg(if sandbox.read_only {
+        "--ro-bind-fd"
+    } else {
+        "--bind-fd"
+    })
+    .arg(&root_fd.to_string())
+    .arg("/workspace");
+    cmd.arg("--remount-ro")
         .arg("/")
         .arg("--seccomp")
         .arg(&filter_fd.to_string())

@@ -61,11 +61,20 @@ const PROFILE_START: &str = r#"
     (literal "/dev/zero" "/dev/random" "/dev/urandom")
 "#;
 
-const PROFILE_END: &str = r#"(allow file-read* file-write-data (literal "/dev/null"))
+const PROFILE_WRITABLE_END: &str = r#"(allow file-read* file-write-data (literal "/dev/null"))
 (allow file-read* file-write* file-map-executable
     (subpath (param "WORKSPACE"))
     (subpath (param "SCRATCH")))
-(deny file-write-unlink (literal (param "WORKSPACE")) (literal (param "SCRATCH")))
+"#;
+
+const PROFILE_READ_ONLY_END: &str = r#"(allow file-read* file-write-data (literal "/dev/null"))
+(allow file-read* file-map-executable
+    (subpath (param "WORKSPACE")))
+(allow file-read* file-write* file-map-executable
+    (subpath (param "SCRATCH")))
+"#;
+
+const PROFILE_END: &str = r#"(deny file-write-unlink (literal (param "WORKSPACE")) (literal (param "SCRATCH")))
 "#;
 
 pub fn temp(dir: &TempDir) -> &Path {
@@ -120,6 +129,11 @@ pub fn launcher(sandbox: &Sandbox, cwd: &Path, access: &Access) -> io::Result<(C
         profile.push_str(&format!("    (literal (param \"ANCESTOR{index}\"))\n"));
     }
     profile.push_str(")\n");
+    profile.push_str(if sandbox.read_only {
+        PROFILE_READ_ONLY_END
+    } else {
+        PROFILE_WRITABLE_END
+    });
     profile.push_str(PROFILE_END);
 
     let mut cmd = Command::new("/usr/bin/sandbox-exec");

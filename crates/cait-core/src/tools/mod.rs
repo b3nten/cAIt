@@ -18,6 +18,8 @@ pub use wire::*;
 pub struct ToolContext {
     pub cancel: CancelToken,
     pub input: Option<crate::InputCapabilities>,
+    /// Runtime-supplied label for delegated calls, never a model argument.
+    pub subagent: Option<String>,
     /// The conversation committed before this call, so an executor can make
     /// context-aware policy decisions without racing external state.
     pub history: Arc<Vec<Arc<Message>>>,
@@ -28,6 +30,7 @@ impl ToolContext {
         Self {
             cancel,
             input: None,
+            subagent: None,
             history: Arc::default(),
         }
     }
@@ -94,6 +97,14 @@ impl Toolbox {
         }
         self.tools.push((spec, tool));
         Ok(())
+    }
+
+    /// Share a selected implementation without exposing the rest of the toolbox.
+    pub fn get_shared(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools
+            .iter()
+            .find(|(spec, _)| spec.name == name)
+            .map(|(_, tool)| tool.clone())
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {

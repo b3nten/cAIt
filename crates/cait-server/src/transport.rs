@@ -216,12 +216,16 @@ fn api() -> Router<App> {
         .route(&format!("{SESSIONS}/{{id}}/title"), put(set_title))
         .route(&format!("{SESSIONS}/{{id}}/threads"), get(threads))
         .route(&format!("{THREADS}/{{id}}"), delete(delete_thread))
+        .route(&format!("{THREADS}/{{id}}/worker"), put(set_worker))
+        .route(&format!("{THREADS}/{{id}}/workers/stop"), post(stop_worker))
         .route(&format!("{THREADS}/{{id}}/title"), put(set_thread_title))
         .route(&format!("{THREADS}/{{id}}/promote"), post(promote_thread))
         .route(&format!("{THREADS}/{{id}}/fork"), post(fork_thread))
         .route(&format!("{THREADS}/{{id}}/status"), post(status))
+        .route(PREFERENCES, get(preferences).patch(update_preferences))
         .route(THREADS, get(list))
         .route(PROVIDERS, get(providers).post(add_provider))
+        .route(TURNS, post(turn).layer(DefaultBodyLimit::max(MAX_FRAME)))
         .route(VALIDATE_MODEL, post(validate_model))
         .route(
             COMPLETIONS,
@@ -280,6 +284,33 @@ async fn threads(State(s): State<App>, Path(id): Path<u64>) -> Response {
 
 async fn delete_thread(State(s): State<App>, Path(id): Path<ThreadId>) -> Response {
     json(move || s.delete_thread(id)).await
+}
+
+async fn stop_worker(
+    State(s): State<App>,
+    Path(id): Path<ThreadId>,
+    Json(name): Json<String>,
+) -> Response {
+    json(move || s.stop_worker(id, &name)).await
+}
+
+async fn preferences(State(s): State<App>) -> Response {
+    json(move || s.store.preferences()).await
+}
+
+async fn update_preferences(
+    State(s): State<App>,
+    Json(change): Json<cait_protocol::PreferenceChange>,
+) -> Response {
+    json(move || s.update_preferences(change)).await
+}
+
+async fn set_worker(
+    State(s): State<App>,
+    Path(id): Path<ThreadId>,
+    Json(body): Json<SetWorker>,
+) -> Response {
+    json(move || s.set_worker(id, body.worker)).await
 }
 
 async fn set_thread_title(
@@ -367,6 +398,16 @@ async fn validate_model(State(s): State<App>, Json(body): Json<ValidateModel>) -
             })
     })
     .await
+}
+
+async fn turn(State(s): State<App>, Json(body): Json<cait_protocol::TurnRequest>) -> Response {
+    let events = match blocking(move || s.server.prepare_turn(body)).await {
+        Ok(events) => events,
+        Err(error) => return failure(error),
+    };
+    Sse::new(events.map(|event| Event::default().json_data(event)))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn complete(State(s): State<App>, Json(body): Json<Completion>) -> Response {

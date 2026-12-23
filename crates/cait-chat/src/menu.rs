@@ -1,5 +1,4 @@
 use cait_client::{ProviderId, QueueId, SessionInfo, ThreadId, ThreadInfo, WorkspaceInfo};
-use cait_core::Reasoning;
 
 use crate::commands::{Command, CommandSet};
 
@@ -8,10 +7,12 @@ pub enum Page {
     Workspaces,
     Sessions,
     Threads,
+    Workers,
     Fork,
     Model,
-    Reasoning,
+    Worker,
     AutoApprove,
+    Theme,
     Status,
     Reconnect,
     Quit,
@@ -42,8 +43,9 @@ pub enum Action {
     Prompt(Prompt),
     Model(String, String),
     AddProvider(ProviderId),
-    Reasoning(Reasoning),
+    WorkerOff,
     DropQueue(QueueId),
+    Theme(crate::theme::Theme),
 }
 
 pub struct Choice {
@@ -69,6 +71,8 @@ pub struct Menu {
     pub query: String,
     pub slash: bool,
     pub searchable: bool,
+    pub workers: bool,
+    pub picker: Option<crate::models::Picker>,
 }
 
 impl Menu {
@@ -80,6 +84,8 @@ impl Menu {
             query: String::new(),
             slash: false,
             searchable: true,
+            workers: false,
+            picker: None,
         }
     }
 
@@ -88,6 +94,12 @@ impl Menu {
             searchable: false,
             ..Self::new(title, choices)
         }
+    }
+
+    pub fn workers() -> Self {
+        let mut menu = Self::fixed("Workers", Vec::new());
+        menu.workers = true;
+        menu
     }
 
     pub fn threads(
@@ -129,9 +141,11 @@ impl Menu {
     }
 
     pub fn is_models(&self) -> bool {
-        self.choices
-            .first()
-            .is_some_and(|choice| matches!(choice.action, Action::Model(..)))
+        self.picker.is_some()
+            || self
+                .choices
+                .first()
+                .is_some_and(|choice| matches!(choice.action, Action::Model(..)))
     }
 
     pub fn is_queue(&self) -> bool {

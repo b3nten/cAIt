@@ -5,11 +5,13 @@ use std::path::PathBuf;
 
 pub const AUTH: &str = "/v3/auth";
 pub const LIVE: &str = "/v3/live";
+pub const TURNS: &str = "/v3/turns";
 pub const COMPLETIONS: &str = "/v3/completions";
 pub const PROVIDERS: &str = "/v3/providers";
 pub const VALIDATE_MODEL: &str = "/v3/models/validate";
 pub const WORKSPACES: &str = "/v3/workspaces";
 pub const SESSIONS: &str = "/v3/sessions";
+pub const PREFERENCES: &str = "/v3/preferences";
 pub const THREADS: &str = "/v3/threads";
 pub const PROOF: &str = "x-cait-proof";
 pub const CHALLENGE: &str = "x-cait-challenge";
@@ -48,6 +50,12 @@ impl Handshake {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetWorker {
+    pub worker: Option<crate::ModelConfig>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct CreateWorkspace {
     pub directory: PathBuf,
 }
@@ -81,6 +89,18 @@ pub struct Completion {
     pub provider: String,
     pub model: String,
     pub request: CompletionRequest,
+}
+
+impl Completion {
+    /// A request-level reasoning choice overrides the model preference.
+    pub fn new(model: crate::ModelConfig, mut request: CompletionRequest) -> Self {
+        request.reasoning = request.reasoning.or(model.reasoning);
+        Self {
+            provider: model.provider,
+            model: model.model,
+            request,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

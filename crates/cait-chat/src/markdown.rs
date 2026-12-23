@@ -7,8 +7,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     highlight,
+    theme::{accent, dim, ink, lavender, peach, secondary},
     transcript::{clean_char, wrap_line},
-    view::{ACCENT, DIM, INK, SECONDARY},
 };
 
 mod table;
@@ -147,12 +147,12 @@ impl Prefix {
             remaining -= size;
             line.push_span(match marker {
                 Marker::Item(text) => {
-                    let bullet = std::mem::take(text).fg(ACCENT);
+                    let bullet = std::mem::take(text).fg(accent());
                     *marker = Marker::Indent(size);
                     bullet
                 }
                 Marker::Indent(size) => Span::raw(" ".repeat(*size)),
-                Marker::Quote | Marker::Code => "│ ".fg(DIM),
+                Marker::Quote | Marker::Code => "│ ".fg(dim()),
             });
         }
         line
@@ -167,7 +167,7 @@ fn render_code(
     code: &str,
 ) {
     let mut row = Row::default();
-    row.push(label, Style::new().fg(DIM));
+    row.push(label, Style::new().fg(dim()));
     row.flush(lines, width, prefix);
     prefix.markers.push(Marker::Code);
     for token in highlight::spans(label, code) {
@@ -212,7 +212,7 @@ fn render_inner(lines: &mut Vec<Line<'static>>, source: &str, width: usize, pref
     let mut lists = Vec::new();
     let mut links = Vec::new();
     let mut styles = Vec::new();
-    let mut style = Style::new().fg(INK);
+    let mut style = Style::new().fg(ink());
     let start = lines.len();
 
     while let Some((event, range)) = events.next() {
@@ -283,7 +283,8 @@ fn render_inner(lines: &mut Vec<Line<'static>>, source: &str, width: usize, pref
             Event::Start(tag) => {
                 styles.push(style);
                 style = match tag {
-                    Tag::Heading { .. } | Tag::Strong | Tag::TableHead => style.bold(),
+                    Tag::Heading { .. } => style.fg(lavender()).bold(),
+                    Tag::Strong | Tag::TableHead => style.bold(),
                     Tag::Emphasis => style.italic(),
                     Tag::Strikethrough => style.crossed_out(),
                     Tag::Link {
@@ -297,7 +298,7 @@ fn render_inner(lines: &mut Vec<Line<'static>>, source: &str, width: usize, pref
                         ..
                     } => {
                         links.push((dest_url, link_type));
-                        style.fg(SECONDARY).underlined()
+                        style.fg(secondary()).underlined()
                     }
                     _ => style,
                 };
@@ -315,7 +316,7 @@ fn render_inner(lines: &mut Vec<Line<'static>>, source: &str, width: usize, pref
                             && !matches!(kind, LinkType::Autolink | LinkType::Email)
                             && !row.text.ends_with(url.as_ref())
                         {
-                            row.push(&format!(" ({url})"), style.fg(DIM));
+                            row.push(&format!(" ({url})"), style.fg(dim()));
                         }
                     }
                     _ => (),
@@ -330,14 +331,14 @@ fn render_inner(lines: &mut Vec<Line<'static>>, source: &str, width: usize, pref
                     }
                 }
             }
-            Event::Code(text) => row.push(&text, style.fg(ACCENT)),
+            Event::Code(text) => row.push(&text, style.fg(peach())),
             Event::SoftBreak | Event::HardBreak => row.flush(lines, width, prefix),
             Event::TaskListMarker(done) => {
-                row.push(if done { "[x] " } else { "[ ] " }, style.fg(ACCENT))
+                row.push(if done { "[x] " } else { "[ ] " }, style.fg(accent()))
             }
             Event::Rule => {
                 let mut line = prefix.line(width);
-                line.push_span("─".repeat(width.saturating_sub(line.width())).fg(DIM));
+                line.push_span("─".repeat(width.saturating_sub(line.width())).fg(dim()));
                 lines.push(line);
             }
             _ => (),
@@ -390,7 +391,7 @@ mod tests {
         let spans = &lines[2].spans;
         assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
         assert!(spans[2].style.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(spans[4].style.fg, Some(ACCENT));
+        assert_eq!(spans[4].style.fg, Some(peach()));
         assert!(spans[6].style.add_modifier.contains(Modifier::UNDERLINED));
     }
 
@@ -410,10 +411,13 @@ mod tests {
     fn highlights_before_wrapping_and_preserves_code_whitespace() {
         let lines = render_text("~~~rust info\nfn f()\n\n\t/* abc\nxyz */\n~~~", 10);
         assert_eq!(lines[0].to_string(), "rust");
-        assert_eq!(lines[1].spans[1], Span::styled("fn", ACCENT));
+        assert_eq!(lines[1].spans[1], Span::styled("fn", accent()));
         assert_eq!(lines[2].to_string(), "│ ");
         assert!(lines[3].to_string().starts_with("│     /*"));
-        assert_eq!(lines.last().unwrap().spans[1], Span::styled("xyz */", DIM));
+        assert_eq!(
+            lines.last().unwrap().spans[1],
+            Span::styled("xyz */", dim())
+        );
         assert!(lines.iter().all(|line| line.width() <= 10));
     }
 
@@ -465,7 +469,7 @@ mod tests {
         let span =
             |i: usize, text: &str| lines[i].spans.iter().find(|s| s.content == text).unwrap();
         assert!(span(3, "Name").style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(span(5, "ok!").style.fg, Some(ACCENT));
+        assert_eq!(span(5, "ok!").style.fg, Some(peach()));
         assert!(span(5, "3").style.add_modifier.contains(Modifier::BOLD));
         assert!(span(7, "x").style.add_modifier.contains(Modifier::ITALIC));
     }
@@ -497,7 +501,7 @@ mod tests {
             ]
         );
         let lines = render_text(source, 20);
-        assert_eq!(lines[4].spans.last().unwrap().style.fg, Some(ACCENT));
+        assert_eq!(lines[4].spans.last().unwrap().style.fg, Some(peach()));
         for width in 1..30 {
             assert!(
                 render_text(source, width)

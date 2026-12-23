@@ -61,6 +61,11 @@ impl Sandbox {
             .env_clear()
             .env("PATH", self.access.path_env())
             .env("LC_ALL", "C")
+            // Avoid inaccessible system Git files and interactive prompts or pagers.
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PAGER", "cat")
             .env("HOME", platform::temp(&scratch))
             .env("TMPDIR", platform::temp(&scratch))
             .env("CARGO_HOME", platform::temp(&scratch).join(".cargo"));

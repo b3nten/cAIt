@@ -2,16 +2,19 @@
 //! a normal `cait_core::Model`; it never needs the provider's API key.
 mod connection;
 mod live;
+mod turn;
 
 use async_trait::async_trait;
 use cait_core::{CompletionRequest, CompletionStream, Model, ModelError, ModelSpec, StreamItem};
 pub use cait_protocol::{
     Approval, CancelScope, Checkpoint, ClientCommand, Command, CompactionId, CompactionOutcome,
     CompactionRecord, ConfiguredEntry, Endpoint, Event, EventKind, History, HistoryItem,
-    IdleReason, PendingKind, PendingMessage, ProviderId, ProviderInfo, ProviderRegistration,
-    QueueId, ReviewDecision, ReviewEvent, ServerEvent, ServerExtension, ServerHistory, ServerItem,
-    SessionInfo, SessionOptions, SessionSnapshot, SettingsChange, StatusId, StatusRecord,
-    StatusReport, ThreadId, ThreadInfo, TurnId, TurnOutcome, TurnStatus, WorkspaceInfo,
+    IdleReason, ModelConfig, PendingKind, PendingMessage, PreferenceChange, Preferences,
+    ProviderId, ProviderInfo, ProviderRegistration, QueueId, ReviewDecision, ReviewEvent,
+    SandboxMode, ServerEvent, ServerExtension, ServerHistory, ServerItem, SessionInfo,
+    SessionOptions, SessionSnapshot, SettingsChange, StatusId, StatusRecord, StatusReport,
+    SubagentInstance, ThreadId, ThreadInfo, TurnId, TurnLimits, TurnOutcome, TurnRequest,
+    TurnResult, TurnStatus, TurnTool, WorkspaceConfig, WorkspaceInfo, http::Completion,
 };
 use cait_protocol::{ENDPOINT_FILE, http::*};
 use futures_util::{StreamExt, TryStreamExt};
@@ -24,6 +27,7 @@ use tokio_util::{
     codec::{FramedRead, LinesCodec},
     io::StreamReader,
 };
+pub use turn::TurnStream;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -153,6 +157,32 @@ impl Client {
         self.get(&format!("{SESSIONS}/{session_id}/threads")).await
     }
 
+    pub async fn stop_worker(&self, id: ThreadId, name: &str) -> Result<()> {
+        self.json(Method::POST, &format!("{THREADS}/{id}/workers/stop"), name)
+            .await
+    }
+
+    pub async fn preferences(&self) -> Result<Preferences> {
+        self.get(PREFERENCES).await
+    }
+
+    pub async fn update_preferences(&self, change: PreferenceChange) -> Result<Preferences> {
+        self.json(Method::PATCH, PREFERENCES, change).await
+    }
+
+    pub async fn set_worker(
+        &self,
+        id: ThreadId,
+        worker: Option<ModelConfig>,
+    ) -> Result<ThreadInfo> {
+        self.json(
+            Method::PUT,
+            &format!("{THREADS}/{id}/worker"),
+            SetWorker { worker },
+        )
+        .await
+    }
+
     pub async fn set_thread_title(&self, id: ThreadId, title: &str) -> Result<ThreadInfo> {
         self.json(
             Method::PUT,
@@ -208,16 +238,22 @@ impl Client {
         self.get(THREADS).await
     }
 
-    pub async fn create(&self, options: SessionOptions) -> Result<Session> {
-        self.session(Open::Create {
+    /// Start a persistent conversation using a model or full session options.
+    pub async fn session(&self, options: impl Into<SessionOptions>) -> Result<Session> {
+        self.open_session(Open::Create {
             session_id: None,
-            options,
+            options: options.into(),
         })
         .await
     }
 
+    /// Backwards-compatible alias for [`Client::session`].
+    pub async fn create(&self, options: SessionOptions) -> Result<Session> {
+        self.session(options).await
+    }
+
     pub async fn create_thread(&self, session_id: u64, options: SessionOptions) -> Result<Session> {
-        self.session(Open::Create {
+        self.open_session(Open::Create {
             session_id: Some(session_id),
             options,
         })
@@ -225,7 +261,7 @@ impl Client {
     }
 
     pub async fn attach(&self, id: ThreadId) -> Result<Session> {
-        self.session(Open::Attach { id }).await
+        self.open_session(Open::Attach { id }).await
     }
 }
 
@@ -248,17 +284,23 @@ impl Model for RemoteModel {
         &self.spec
     }
     async fn stream(&self, request: &CompletionRequest) -> cait_core::Result<CompletionStream> {
-        let body = encode(&Completion {
-            provider: self.spec.provider.clone(),
-            model: self.spec.name.clone(),
-            request: request.clone(),
-        })
-        .map_err(remote_error)?;
-        let reply = self
-            .client
-            .request(Method::POST, COMPLETIONS, body)
+        self.client
+            .completion(Completion {
+                provider: self.spec.provider.clone(),
+                model: self.spec.name.clone(),
+                request: request.clone(),
+            })
             .await
-            .map_err(remote_error)?;
+            .map_err(remote_error)
+    }
+}
+
+impl Client {
+    /// Stream a single inference. The caller, not the server, handles any tool calls.
+    pub async fn completion(&self, request: Completion) -> Result<CompletionStream> {
+        let reply = self
+            .request(Method::POST, COMPLETIONS, encode(&request)?)
+            .await?;
         let reader = StreamReader::new(
             reply
                 .response

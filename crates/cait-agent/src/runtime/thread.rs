@@ -24,6 +24,8 @@ impl Thread {
         let (output, events) = mpsc::unbounded_channel();
         let (news, children) = mpsc::unbounded_channel();
         let supervisor = Supervisor::new(&agent, news);
+        // The live supervisor now owns the replaceable definition set.
+        agent.subagents = Default::default();
         let mailbox = Mailbox {
             input,
             output,

@@ -8,9 +8,9 @@ use std::{
 use cait_core::{Message, Reasoning};
 use cait_protocol::{
     Checkpoint, CompactionId, CompactionOutcome, CompactionRecord, ConfiguredEntry, History,
-    HistoryItem, ServerExtension, ServerItem, SessionInfo, SessionOptions, SessionSnapshot,
-    StatusId, StatusRecord, StatusReport, ThreadId, ThreadInfo, TurnId, TurnOutcome, TurnStatus,
-    WorkspaceInfo,
+    HistoryItem, PreferenceChange, Preferences, ServerExtension, ServerItem, SessionInfo,
+    SessionOptions, SessionSnapshot, StatusId, StatusRecord, StatusReport, ThreadId, ThreadInfo,
+    TurnId, TurnOutcome, TurnStatus, WorkspaceInfo,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params,
@@ -186,7 +186,7 @@ impl Store {
             2 => tx
                 .execute_batch("ALTER TABLE sessions DROP COLUMN mode;")
                 .map_err(sql_error)?,
-            3..=11 => (),
+            3..=12 => (),
             _ => {
                 return Err(io::Error::other(format!(
                     "unsupported storage version {version}"
@@ -261,9 +261,44 @@ impl Store {
             )
             .map_err(sql_error)?;
         }
+        if version < 12 {
+            tx.execute_batch("CREATE TABLE preferences (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL); PRAGMA user_version = 12;").map_err(sql_error)?;
+        }
         tx.commit().map_err(sql_error)?;
         Ok(Self {
             connection: Mutex::new(db),
+        })
+    }
+
+    pub fn preferences(&self) -> io::Result<Preferences> {
+        let db = self.db()?;
+        read_preferences(&db)
+    }
+
+    pub fn update_preferences(&self, change: PreferenceChange) -> io::Result<Preferences> {
+        self.write(|db| {
+            let mut prefs = read_preferences(db)?;
+            match change {
+                PreferenceChange::Model(model) => prefs.model = Some(model),
+                PreferenceChange::Worker(worker) => prefs.worker = worker,
+                PreferenceChange::Favourite(model) => {
+                    if let Some(saved) = prefs.favourites.iter_mut().find(|m| m.same_model(&model))
+                    {
+                        *saved = model;
+                    } else {
+                        prefs.favourites.push(model);
+                    }
+                }
+                PreferenceChange::Unfavourite(model) => {
+                    prefs.favourites.retain(|m| !m.same_model(&model))
+                }
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO preferences (id, value) VALUES (1, ?)",
+                [serde_json::to_string(&prefs)?],
+            )
+            .map_err(sql_error)?;
+            Ok(prefs)
         })
     }
 
@@ -762,6 +797,16 @@ fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionInfo> {
         auto_approve: row.get(3)?,
         main_thread_id: optional_thread_id(row, 4)?,
     })
+}
+
+fn read_preferences(db: &Connection) -> io::Result<Preferences> {
+    Ok(db
+        .query_row("SELECT value FROM preferences WHERE id = 1", [], |row| {
+            decode(row, 0)
+        })
+        .optional()
+        .map_err(sql_error)?
+        .unwrap_or_default())
 }
 
 fn read_session(db: &Connection, id: u64) -> io::Result<SessionInfo> {

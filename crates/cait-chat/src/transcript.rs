@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     markdown,
-    view::{ACCENT, DIM, INK, MINT, ROSE},
+    theme::{accent, dim, ink, lavender, mint, peach, pink, rose, secondary},
 };
 
 pub fn clean(text: &str) -> String {
@@ -97,6 +97,7 @@ pub fn wrap_line(text: &str, width: usize, mut emit: impl FnMut(&str)) {
 
 enum Entry {
     Speaker(&'static str),
+    Subagent(String),
     Text(Role, String),
     MessageEnd,
     Reasoning(ReasoningRow),
@@ -108,30 +109,30 @@ enum Entry {
 #[derive(Default)]
 struct ReasoningRow {
     text: String,
-    requested: bool,
     expanded: bool,
     done: bool,
     top: usize,
     max_top: usize,
 }
 
+fn computing_header(done: bool) -> Line<'static> {
+    let (symbol, color) = if done {
+        ("✦", mint())
+    } else {
+        ("☾", lavender())
+    };
+    Line::from(vec![symbol.fg(color), " computing".fg(lavender())])
+}
+
 impl ReasoningRow {
     fn render(&mut self, lines: &mut Vec<Line<'static>>, width: usize, height: usize) {
         let text = self.text.trim_matches(['\r', '\n']);
-        let readable = !text.trim().is_empty();
-        if !readable && !self.done && !self.requested {
+        if text.trim().is_empty() {
             return;
         }
-        let (symbol, color) = if self.done {
-            ("✓", MINT)
-        } else {
-            ("…", DIM)
-        };
-        let mut header = Line::from(vec![symbol.fg(color), " computing".fg(DIM)]);
-        if readable {
-            header.push_span(if self.expanded { " ▾" } else { " ▸" }.fg(DIM));
-        }
-        if !readable || !self.expanded {
+        let mut header = computing_header(self.done);
+        header.push_span(if self.expanded { " ▾" } else { " ▸" }.fg(dim()));
+        if !self.expanded {
             lines.push(header);
             return;
         }
@@ -148,7 +149,7 @@ impl ReasoningRow {
         }
         lines.push(header);
         for row in rows.into_iter().skip(self.top).take(height) {
-            lines.push(Line::from(vec!["  │ ".fg(DIM), row.fg(DIM)]));
+            lines.push(Line::from(vec!["  │ ".fg(dim()), row.fg(dim())]));
         }
     }
 }
@@ -163,16 +164,52 @@ struct ToolRow {
 
 impl ToolRow {
     fn render(&self, lines: &mut Vec<Line<'static>>, width: usize) {
+        // Keep coordination calls in history so a later failure can appear in place.
+        if matches!(
+            self.name.as_str(),
+            "list_agents"
+                | "list_workers"
+                | "inspect_agent"
+                | "inspect_worker"
+                | "wait_agent"
+                | "wait_worker"
+        ) && !self.failed()
+        {
+            return;
+        }
         let (symbol, color) = self.state();
-        let preview = self.preview();
+        let action = match self.name.as_str() {
+            "spawn_agent" | "spawn_worker" => Some("delegate"),
+            "send_agent" | "send_worker" => Some("follow_up"),
+            "wait_agent" | "wait_worker" => Some("wait_for"),
+            "close_agent" | "close_worker" => Some("close"),
+            "list_agents" | "list_workers" => Some("workers"),
+            "inspect_agent" | "inspect_worker" => Some("inspect"),
+            _ => None,
+        };
+        let preview = if self.expanded { None } else { self.preview() };
         lines.push(status_header(
             symbol,
             color,
-            &self.name,
+            action.unwrap_or(&self.name),
             preview.as_deref(),
             width,
         ));
         if !self.expanded {
+            return;
+        }
+        if action.is_some() {
+            if let Some(text) = self.preview() {
+                tool_detail(lines, &text, width, dim());
+            }
+            if let Some(result) = &self.result {
+                tool_detail(
+                    lines,
+                    result.text(),
+                    width,
+                    if self.failed() { rose() } else { ink() },
+                );
+            }
             return;
         }
         if let Some(arguments) = &self.arguments {
@@ -180,28 +217,37 @@ impl ToolRow {
                 serde_json::Value::String(raw) => raw.clone(),
                 _ => format!("{arguments:#}"),
             };
-            tool_detail(lines, &text, width, DIM);
+            tool_detail(lines, &text, width, dim());
         }
         if let Some(result) = &self.result {
             let text = result.text().trim_matches(['\r', '\n']);
             if !text.is_empty() {
-                tool_detail(lines, text, width, if color == ROSE { ROSE } else { INK });
+                tool_detail(
+                    lines,
+                    text,
+                    width,
+                    if color == rose() { rose() } else { ink() },
+                );
             }
         }
     }
 
+    fn failed(&self) -> bool {
+        self.result.as_ref().is_some_and(|result| {
+            !matches!(result.status, ToolStatus::Ok)
+                || result.output.exit_code.is_some_and(|code| code != 0)
+        })
+    }
+
     fn state(&self) -> (&'static str, Color) {
-        if let Some(result) = self.result.as_deref() {
-            match result.status {
-                ToolStatus::Ok if result.output.exit_code.is_none_or(|code| code == 0) => {
-                    ("✓", MINT)
-                }
-                _ => ("✗", ROSE),
-            }
+        if self.failed() {
+            ("✕", rose())
+        } else if self.result.is_some() {
+            ("✦", mint())
         } else if self.reviewing {
-            ("?", ACCENT)
+            ("◇", accent())
         } else {
-            ("…", DIM)
+            ("✧", lavender())
         }
     }
 
@@ -212,6 +258,14 @@ impl ToolRow {
         if let Some(arguments) = &self.arguments
             && let Some(preview) = argument_preview(&self.name, arguments)
         {
+            if matches!(self.name.as_str(), "spawn_agent" | "spawn_worker")
+                && let Some(id) = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.output.annotation.as_ref())
+            {
+                return Some(format!("{id} · {preview}"));
+            }
             return Some(preview);
         }
         let result = self.result.as_deref()?;
@@ -234,16 +288,16 @@ fn status_header(
     let available = width.saturating_sub(symbol.width() + 1);
     let name = clip(name, available);
     let name_width = name.width();
-    let room = available.saturating_sub(name_width + 3);
+    let room = available.saturating_sub(name_width + 1);
     let preview = preview.filter(|_| room >= 4);
     let mut spans = vec![
         symbol.to_owned().fg(color),
-        " ".fg(DIM),
-        name.fg(ACCENT).bold(),
+        " ".fg(dim()),
+        name.fg(peach()).bold(),
     ];
     if let Some(preview) = preview {
-        spans.push(" • ".fg(DIM));
-        spans.push(clip(preview, room).fg(DIM));
+        spans.push(Span::raw(" "));
+        spans.push(clip(preview, room).fg(secondary()));
     }
     Line::from(spans)
 }
@@ -259,9 +313,9 @@ struct CompactionRow {
 impl CompactionRow {
     fn render(&self, lines: &mut Vec<Line<'static>>, width: usize) {
         let (symbol, color) = match &self.outcome {
-            None => ("…", DIM),
-            Some(CompactionOutcome::Completed { .. }) => ("✓", MINT),
-            Some(CompactionOutcome::Failed { .. } | CompactionOutcome::Cancelled) => ("✗", ROSE),
+            None => ("✧", lavender()),
+            Some(CompactionOutcome::Completed { .. }) => ("✦", mint()),
+            Some(CompactionOutcome::Failed { .. } | CompactionOutcome::Cancelled) => ("✕", rose()),
         };
         let preview = match &self.outcome {
             Some(CompactionOutcome::Completed {
@@ -298,11 +352,11 @@ impl CompactionRow {
             return;
         }
         if let Some(instructions) = &self.instructions {
-            tool_detail(lines, instructions, width, DIM);
+            tool_detail(lines, instructions, width, dim());
         }
         match &self.outcome {
-            Some(CompactionOutcome::Failed { error }) => tool_detail(lines, error, width, ROSE),
-            Some(CompactionOutcome::Cancelled) => tool_detail(lines, "cancelled", width, ROSE),
+            Some(CompactionOutcome::Failed { error }) => tool_detail(lines, error, width, rose()),
+            Some(CompactionOutcome::Cancelled) => tool_detail(lines, "cancelled", width, rose()),
             _ => {}
         }
     }
@@ -323,15 +377,48 @@ impl StatusRow {
     fn render(&self, lines: &mut Vec<Line<'static>>, width: usize) {
         match &self.state {
             StatusState::Pending => {
-                lines.push(status_header("…", DIM, "status", None, width));
+                lines.push(status_header("✧", lavender(), "status", None, width));
             }
             StatusState::Report(report) => render_status(lines, report, width),
             StatusState::Failed(error) => {
                 let error = one_line(error);
-                lines.push(status_header("✗", ROSE, "status", error.as_deref(), width));
+                lines.push(status_header(
+                    "✕",
+                    rose(),
+                    "status",
+                    error.as_deref(),
+                    width,
+                ));
             }
         }
     }
+}
+
+// Only called for runtime-marked reports. Do not interpret a user's pasted
+// XML (or code in the body of a report) as an agent identity.
+fn report_parts(text: &str) -> (String, &str) {
+    if let Some((heading, body)) = text.split_once('\n') {
+        if let Some(label) = heading.strip_prefix("Subagent ") {
+            return (format!("↳ {label}"), body);
+        }
+        // Pre-name transcripts used an XML wrapper.
+        if heading.starts_with("<subagent ")
+            && let Some(body) = body.strip_suffix("\n</subagent>")
+        {
+            let attr = |name: &str| heading.split_once(name)?.1.split_once('"').map(|(v, _)| v);
+            let role = attr("name=\"").unwrap_or("Subagent");
+            let id = attr("id=\"").unwrap_or("?");
+            return (format!("↳ {role} #{id}"), body);
+        }
+    }
+    ("Subagent".into(), text)
+}
+
+fn agent_id(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(one_line)
+        .or_else(|| value.as_u64().map(|id| format!("#{id}")))
 }
 
 fn argument_preview(name: &str, arguments: &serde_json::Value) -> Option<String> {
@@ -353,6 +440,24 @@ fn argument_preview(name: &str, arguments: &serde_json::Value) -> Option<String>
             .and_then(one_line)
     };
     match name {
+        "spawn_agent" => Some(format!("{} — {}", field(&["agent"])?, field(&["task"])?)),
+        "spawn_worker" => field(&["task"]),
+        "send_worker" | "send_agent" => Some(format!(
+            "{} — {}",
+            agent_id(&arguments["id"])?,
+            field(&["message"])?
+        )),
+        "wait_worker" | "wait_agent" => Some(
+            arguments["ids"]
+                .as_array()?
+                .iter()
+                .filter_map(agent_id)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        "inspect_worker" | "close_worker" | "inspect_agent" | "close_agent" => {
+            agent_id(&arguments["id"])
+        }
         "web_fetch" => field(&["url"]),
         "web_search" => field(&["query"]),
         "read" | "write" | "edit" | "view_image" => field(&["path", "file_path"]),
@@ -392,7 +497,7 @@ fn one_line(text: &str) -> Option<String> {
 
 fn tool_detail(lines: &mut Vec<Line<'static>>, text: &str, width: usize, color: Color) {
     for line in wrap(text, width.saturating_sub(4)) {
-        lines.push(Line::from(vec!["  │ ".fg(DIM), line.fg(color)]));
+        lines.push(Line::from(vec!["  │ ".fg(dim()), line.fg(color)]));
     }
 }
 
@@ -468,6 +573,7 @@ pub struct Transcript {
     pending: HashMap<String, usize>,
     reviewing: HashSet<String>,
     pub streaming: String,
+    pending_reasoning: bool,
     live_reasoning: Option<usize>,
     lines: Vec<Line<'static>>,
     width: usize,
@@ -494,7 +600,7 @@ impl Transcript {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.history.is_empty() && self.streaming.is_empty()
+        self.history.is_empty() && self.streaming.is_empty() && !self.pending_reasoning
     }
 
     pub fn can_compact(&self) -> bool {
@@ -514,6 +620,12 @@ impl Transcript {
             self.lines.truncate(start);
             self.offsets.truncate(index);
         }
+    }
+
+    pub fn invalidate_theme(&mut self) {
+        self.lines.clear();
+        self.offsets.clear();
+        self.drag = None;
     }
 
     pub fn toggle(&mut self, index: usize) {
@@ -568,22 +680,17 @@ impl Transcript {
     }
 
     pub fn begin_reasoning(&mut self) {
-        let index = self.reasoning_index();
-        if let Entry::Reasoning(row) = &mut self.history[index] {
-            row.requested = true;
-            self.invalidate(index);
-        }
-    }
-
-    fn reasoning_index(&mut self) -> usize {
-        *self.live_reasoning.get_or_insert_with(|| {
-            self.history.push(Entry::Reasoning(ReasoningRow::default()));
-            self.history.len() - 1
-        })
+        self.pending_reasoning = true;
     }
 
     pub fn push_reasoning(&mut self, text: &str) {
-        let index = self.reasoning_index();
+        if !text.trim().is_empty() {
+            self.pending_reasoning = false;
+        }
+        let index = *self.live_reasoning.get_or_insert_with(|| {
+            self.history.push(Entry::Reasoning(ReasoningRow::default()));
+            self.history.len() - 1
+        });
         if let Entry::Reasoning(row) = &mut self.history[index] {
             let redraw = row.expanded || row.text.trim().is_empty();
             row.text.push_str(text);
@@ -593,7 +700,9 @@ impl Transcript {
         }
     }
 
-    fn take_reasoning(&mut self) -> Option<ReasoningRow> {
+    fn take_stream(&mut self) -> Option<ReasoningRow> {
+        self.streaming.clear();
+        self.pending_reasoning = false;
         let index = self.live_reasoning.take()?;
         self.invalidate(index);
         if self.reveal == Some(index) {
@@ -606,14 +715,12 @@ impl Transcript {
     }
 
     pub fn clear_stream(&mut self) {
-        self.streaming.clear();
-        self.take_reasoning();
+        self.take_stream();
     }
 
     pub fn commit(&mut self, message: Message) {
         self.messages += 1;
-        self.streaming.clear();
-        let mut live = self.take_reasoning();
+        let mut live = self.take_stream();
         if let Some(usage) = message.usage {
             self.context = Context::Reported(usage);
         }
@@ -629,6 +736,15 @@ impl Transcript {
                 row.done = true;
                 self.history.push(Entry::Reasoning(row));
             }
+        }
+        if message.subagent_report {
+            let text = message.text();
+            let (header, body) = report_parts(&text);
+            self.history.push(Entry::Subagent(header));
+            self.history
+                .push(Entry::Text(Role::Assistant, body.trim().to_owned()));
+            self.history.push(Entry::MessageEnd);
+            return;
         }
         let speaker = match message.role {
             Role::User => Some("You"),
@@ -997,12 +1113,20 @@ impl Transcript {
             self.offsets.push(self.lines.len());
             match entry {
                 Entry::Speaker(label) => speaker(&mut self.lines, label),
+                Entry::Subagent(header) => {
+                    if self.lines.last().is_none_or(|line| !line.spans.is_empty()) {
+                        self.lines.push(Line::default());
+                    }
+                    for line in wrap(header, width) {
+                        self.lines.push(Line::from(line).fg(accent()).bold());
+                    }
+                }
                 Entry::MessageEnd => self.lines.push(Line::default()),
                 Entry::Text(Role::Assistant, text) => {
                     markdown::render(&mut self.lines, text, width)
                 }
                 Entry::Text(role, text) => {
-                    let color = if *role == Role::User { INK } else { DIM };
+                    let color = if *role == Role::User { ink() } else { dim() };
                     plain(&mut self.lines, text, width, color);
                 }
                 Entry::Reasoning(row) => row.render(&mut self.lines, width, reasoning_height),
@@ -1019,6 +1143,10 @@ impl Transcript {
             self.stream_start = Some(self.lines.len());
             markdown::render(&mut self.lines, streaming, width);
             self.lines.push(Line::default());
+        }
+        // A request without a summary follows the live reply, outside cached history.
+        if self.pending_reasoning {
+            self.lines.push(computing_header(false));
         }
         if let Some(index) = self.reveal.take() {
             let header = self.offsets[index];
@@ -1048,7 +1176,8 @@ fn speaker(lines: &mut Vec<Line<'static>>, label: &'static str) {
     if lines.last().is_none_or(|line| !line.spans.is_empty()) {
         lines.push(Line::default());
     }
-    lines.push(Line::from(label).fg(ACCENT).bold());
+    let color = if label == "You" { pink() } else { secondary() };
+    lines.push(Line::from(label).fg(color).bold());
 }
 
 fn prefixed(lines: &mut Vec<Line<'static>>, text: &str, width: usize, prefix: &'static str) {
@@ -1061,7 +1190,7 @@ fn prefixed(lines: &mut Vec<Line<'static>>, text: &str, width: usize, prefix: &'
         } else {
             " ".repeat(prefix.width())
         };
-        lines.push(Line::from(vec![mark.fg(ACCENT), Span::raw(line)]));
+        lines.push(Line::from(vec![mark.fg(accent()), Span::raw(line)]));
     }
 }
 
@@ -1072,9 +1201,9 @@ fn render_status(lines: &mut Vec<Line<'static>>, report: &StatusReport, width: u
     if lines.last().is_none_or(|line| !line.spans.is_empty()) {
         lines.push(Line::default());
     }
-    lines.push(Line::from("Status · Main").fg(ACCENT).bold());
+    lines.push(Line::from("Status · Main").fg(accent()).bold());
     if !report.summary.is_empty() {
-        plain(lines, &report.summary, width, INK);
+        plain(lines, &report.summary, width, ink());
     }
     for (label, items) in [
         ("Completed", &report.completed),
@@ -1082,9 +1211,9 @@ fn render_status(lines: &mut Vec<Line<'static>>, report: &StatusReport, width: u
         ("Blockers", &report.blockers),
         ("Next steps", &report.next_steps),
     ] {
-        lines.push(Line::from(label).fg(ACCENT));
+        lines.push(Line::from(label).fg(accent()));
         if items.is_empty() {
-            lines.push(Line::from("• None").fg(DIM));
+            lines.push(Line::from("• None").fg(dim()));
         }
         for item in items {
             prefixed(lines, item, width, "• ");
@@ -1204,7 +1333,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["", "You", "**literal**", "", "Cait", "Example"]
         );
-        assert_eq!(draft[7].spans[1], Span::styled("let", ACCENT));
+        assert_eq!(draft[7].spans[1], Span::styled("let", accent()));
         assert_eq!(draft.last(), Some(&Line::default()));
         transcript.streaming.push_str("\n```");
         let narrow = transcript.visible(12, 20);
@@ -1245,7 +1374,7 @@ mod tests {
         assert_eq!(transcript.context, Context::Reported(usage));
         for width in [80, 32] {
             let lines = transcript.visible(width, 40);
-            assert_eq!(lines[4].style.fg, Some(ACCENT));
+            assert_eq!(lines[4].style.fg, Some(accent()));
             assert_eq!(
                 lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 [
@@ -1365,17 +1494,106 @@ mod tests {
         for width in [40, 60] {
             let lines = transcript.visible(width, 10);
             assert_eq!(lines.len(), 2);
-            assert_eq!(lines[0].to_string(), "… read • a");
-            assert_eq!(lines[1].to_string(), "✓ read • b");
-            assert_eq!(lines[1].spans[0].style.fg, Some(MINT));
-            assert_eq!(lines[1].spans[2].style.fg, Some(ACCENT));
-            assert_eq!(lines[1].spans[4].style.fg, Some(DIM));
+            assert_eq!(lines[0].to_string(), "✧ read a");
+            assert_eq!(lines[1].to_string(), "✦ read b");
+            assert_eq!(lines[1].spans[0].style.fg, Some(mint()));
+            assert_eq!(lines[1].spans[2].style.fg, Some(peach()));
+            assert_eq!(lines[1].spans[4].style.fg, Some(secondary()));
         }
         transcript.toggle(1);
         let lines = transcript.visible(40, 10);
-        assert_eq!(lines[0].to_string(), "… read • a");
-        assert_eq!(lines[1].to_string(), "✓ read • b");
+        assert_eq!(lines[0].to_string(), "✧ read a");
+        assert_eq!(lines[1].to_string(), "✦ read");
         assert_eq!(lines.last().unwrap().to_string(), "  │ contents");
+    }
+
+    #[test]
+    fn subagent_reports_and_tool_rows_are_readable_on_replay() {
+        use cait_core::{ToolCall, ToolOutput, ToolResult};
+        use serde_json::json;
+        let mut transcript = Transcript::default();
+        transcript.commit(Message::tool_use(vec![
+            ToolCall::new(
+                "s",
+                "spawn_agent",
+                json!({"agent":"reviewer","task":"Check migration"}),
+            ),
+            ToolCall::new(
+                "m",
+                "send_agent",
+                json!({"id":"Ada","message":"Check tests"}),
+            ),
+            ToolCall::new("w", "wait_agent", json!({"ids":["Ada", "Eli"]})),
+            ToolCall::new("i", "inspect_agent", json!({"id":"Eli"})),
+            ToolCall::new("l", "list_agents", json!({})),
+        ]));
+        let mut spawned = ToolOutput::text("Spawned reviewer with id Ada");
+        spawned.annotation = Some("Ada".into());
+        transcript.commit(Message::answers(vec![
+            ToolResult::ok("s", "spawn_agent", spawned),
+            ToolResult::ok("l", "list_agents", ToolOutput::text(r#"[{"id":"Ada","name":"reviewer","status":"running","queued":1,"task":"Check tests"}]"#)),
+        ]));
+        for text in [
+            "Subagent Ada · reviewer · task 1 · idle\n**Passed**",
+            "<subagent id=\"2\" name=\"legacy\">\nOld report\n</subagent>",
+        ] {
+            let mut message = Message::user(text);
+            message.subagent_report = true;
+            transcript.commit(message);
+        }
+        let output = transcript
+            .visible(100, 30)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [
+            "delegate Ada · reviewer — Check migration",
+            "follow_up Ada — Check tests",
+            "↳ Ada · reviewer · task 1 · idle",
+            "Passed",
+            "↳ legacy #2",
+            "Old report",
+        ] {
+            assert!(output.contains(text), "{text} missing in {output}");
+        }
+        for hidden in ["wait_for", "inspect", "workers", "1 queued"] {
+            assert!(!output.contains(hidden), "{output}");
+        }
+        assert!(!output.contains("<subagent") && !output.contains('{') && !output.contains("**"));
+    }
+
+    #[test]
+    fn worker_coordination_only_appears_on_failure() {
+        use cait_core::{ToolCall, ToolOutput, ToolResult};
+        use serde_json::json;
+        for (name, label) in [
+            ("list_workers", "workers"),
+            ("inspect_worker", "inspect"),
+            ("wait_worker", "wait_for"),
+        ] {
+            let mut transcript = Transcript::default();
+            transcript.commit(Message::tool_use(vec![
+                ToolCall::new("a", name, json!({})),
+                ToolCall::new("b", name, json!({})),
+                ToolCall::new("c", "close_worker", json!({"id":"Ada"})),
+            ]));
+            assert_eq!(transcript.visible(80, 10).len(), 1);
+            assert_eq!(transcript.visible_toggles(10).collect::<Vec<_>>(), [(0, 2)]);
+            transcript.finish_tool(ToolResult::ok("a", name, ToolOutput::text("ok")));
+            assert_eq!(transcript.visible(80, 10).len(), 1);
+            transcript.finish_tool(ToolResult::new("b", name, Err("worker unavailable")));
+            let lines = transcript.visible(80, 10);
+            assert_eq!(lines[0].to_string(), format!("✕ {label}"));
+            assert_eq!(lines[1].to_string(), "✧ close Ada");
+            transcript.toggle(1);
+            assert!(
+                transcript
+                    .visible(80, 10)
+                    .iter()
+                    .any(|line| line.to_string().contains("worker unavailable"))
+            );
+        }
     }
 
     #[test]
@@ -1404,18 +1622,18 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "… read • src/main.rs",
-                "… write • notes.txt",
-                "… edit • lib.rs",
-                "… bash • cargo test --all",
-                "… mcp_search • tool calls",
-                "… read • raw.txt",
+                "✧ read src/main.rs",
+                "✧ write notes.txt",
+                "✧ edit lib.rs",
+                "✧ bash cargo test --all",
+                "✧ mcp_search tool calls",
+                "✧ read raw.txt",
             ]
         );
 
         // A long preview is clipped while the status symbol stays visible.
-        let narrow = transcript.visible(18, 20);
-        assert_eq!(narrow[0].to_string(), "… read • src/main…");
+        let narrow = transcript.visible(16, 20);
+        assert_eq!(narrow[0].to_string(), "✧ read src/main…");
 
         // Results can supply a preview when the original call was not loaded.
         let mut orphan = Transcript::default();
@@ -1427,7 +1645,7 @@ mod tests {
                 ..ToolOutput::text("Wrote out.txt")
             },
         )]));
-        assert_eq!(orphan.visible(80, 10)[0].to_string(), "✓ write • out.txt");
+        assert_eq!(orphan.visible(80, 10)[0].to_string(), "✦ write out.txt");
     }
 
     #[test]
@@ -1441,14 +1659,14 @@ mod tests {
             "write",
             serde_json::json!({}),
         )]));
-        assert_eq!(transcript.visible(40, 10)[0].to_string(), "? write");
+        assert_eq!(transcript.visible(40, 10)[0].to_string(), "◇ write");
         transcript.review_finished("a");
-        assert_eq!(transcript.visible(40, 10)[0].to_string(), "… write");
+        assert_eq!(transcript.visible(40, 10)[0].to_string(), "✧ write");
         transcript.review_started("a");
         transcript.finish_tool(ToolResult::ok("a", "write", ToolOutput::text("done")));
-        assert_eq!(transcript.visible(40, 10)[0].to_string(), "✓ write");
+        assert_eq!(transcript.visible(40, 10)[0].to_string(), "✦ write");
         transcript.review_finished("a");
-        assert_eq!(transcript.visible(40, 10)[0].to_string(), "✓ write");
+        assert_eq!(transcript.visible(40, 10)[0].to_string(), "✦ write");
     }
 
     #[test]
@@ -1524,9 +1742,9 @@ mod tests {
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(!text.contains("model p:m"));
         assert!(!text.contains("hidden summary"));
-        assert!(text.contains("✓ compact • 1 message · ~5 tokens · automatic"));
-        assert!(at("first") < at("✓ compact"));
-        assert!(at("✓ compact") < at("second"));
+        assert!(text.contains("✦ compact 1 message · ~5 tokens · automatic"));
+        assert!(at("first") < at("✦ compact"));
+        assert!(at("✦ compact") < at("second"));
         assert!(at("second") < at("checkpoint reached"));
 
         // Compaction details stay folded until the row is expanded.
@@ -1551,7 +1769,7 @@ mod tests {
         });
         assert_eq!(
             transcript.visible(60, 10)[0].to_string(),
-            "… compact • Keep dates"
+            "✧ compact Keep dates"
         );
         transcript.apply_compaction(CompactionRecord::Ended {
             id: first,
@@ -1563,7 +1781,7 @@ mod tests {
         });
         let lines = transcript.visible(60, 10);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].to_string(), "✓ compact • 2 messages · ~20 tokens");
+        assert_eq!(lines[0].to_string(), "✦ compact 2 messages · ~20 tokens");
 
         let second = CompactionId(1);
         transcript.apply_compaction(CompactionRecord::Started {
@@ -1578,11 +1796,11 @@ mod tests {
             },
         });
         let lines = transcript.visible(60, 10);
-        assert_eq!(lines[1].to_string(), "✗ compact • provider down");
+        assert_eq!(lines[1].to_string(), "✕ compact provider down");
 
         let status = StatusId(0);
         transcript.apply_status(StatusRecord::Requested { id: status });
-        assert_eq!(transcript.visible(60, 10)[2].to_string(), "… status");
+        assert_eq!(transcript.visible(60, 10)[2].to_string(), "✧ status");
         transcript.apply_status(StatusRecord::Received {
             id: status,
             report: StatusReport {
@@ -1600,7 +1818,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Status · Main") && text.contains("Ready"));
-        assert!(!text.contains("… status"));
+        assert!(!text.contains("✧ status"));
 
         let failed = StatusId(1);
         transcript.apply_status(StatusRecord::Requested { id: failed });
@@ -1610,7 +1828,7 @@ mod tests {
         });
         assert_eq!(
             transcript.visible(60, 20).last().unwrap().to_string(),
-            "✗ status • offline"
+            "✕ status offline"
         );
     }
 
@@ -1640,10 +1858,10 @@ mod tests {
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            ["✓ computing ▸", "", "Cait", "final", ""]
+            ["✦ computing ▸", "", "Cait", "final", ""]
         );
         let header = &transcript.visible(40, 10)[0];
-        assert_eq!(header.spans[0].style.fg, Some(MINT));
-        assert_eq!(header.spans[1].style.fg, Some(DIM));
+        assert_eq!(header.spans[0].style.fg, Some(mint()));
+        assert_eq!(header.spans[1].style.fg, Some(lavender()));
     }
 }

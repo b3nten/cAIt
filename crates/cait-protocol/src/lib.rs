@@ -1,16 +1,18 @@
 pub mod http;
+mod turn;
+pub use turn::*;
 
 pub use cait_agent::{
     CancelScope, Checkpoint, Command, CompactionId, CompactionOutcome, CompactionRecord,
     ConfiguredEntry, Event, EventKind, History, HistoryItem, IdleReason, PendingKind,
-    PendingMessage, QueueId, SettingsChange, ThreadId, TurnId, TurnOutcome,
+    PendingMessage, QueueId, SettingsChange, SubagentInstance, ThreadId, TurnId, TurnOutcome,
 };
 use cait_core::{Message, Reasoning, ToolCall};
 pub use cait_providers::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 14;
 pub const ENDPOINT_FILE: &str = "storage/server.ron";
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -58,6 +60,49 @@ pub struct ThreadInfo {
     pub options: SessionOptions,
 }
 
+/// A provider and model together with its own reasoning preference.
+/// None means provider default, never another model's reasoning.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelConfig {
+    pub provider: String,
+    pub model: String,
+    pub reasoning: Option<Reasoning>,
+}
+
+impl ModelConfig {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            reasoning: None,
+        }
+    }
+
+    pub fn with_reasoning(mut self, reasoning: Reasoning) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
+    pub fn same_model(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.model == other.model
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Preferences {
+    pub model: Option<ModelConfig>,
+    pub worker: Option<ModelConfig>,
+    pub favourites: Vec<ModelConfig>,
+}
+
+/// Mutate one setting at a time, so two clients needn't rewrite each other's defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "setting", content = "value", rename_all = "snake_case")]
+pub enum PreferenceChange {
+    Model(ModelConfig),
+    Worker(Option<ModelConfig>),
+    Favourite(ModelConfig),
+    Unfavourite(ModelConfig),
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionOptions {
     pub provider: String,
@@ -66,16 +111,41 @@ pub struct SessionOptions {
     pub context_window: Option<u32>,
     pub system: Option<String>,
     pub reasoning: Option<Reasoning>,
+    /// Explicit and independent. Older threads, including those with a legacy
+    /// subagent name list, deserialize with delegation disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<ModelConfig>,
 }
 
 impl SessionOptions {
+    pub fn main_model(&self) -> ModelConfig {
+        ModelConfig {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            reasoning: self.reasoning,
+        }
+    }
+    pub fn set_main_model(&mut self, config: ModelConfig) {
+        self.provider = config.provider;
+        self.model = config.model;
+        self.reasoning = config.reasoning;
+        self.context_window = None;
+    }
     pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        ModelConfig::new(provider, model).into()
+    }
+}
+
+// Keep the existing flat session wire and storage format.
+impl From<ModelConfig> for SessionOptions {
+    fn from(config: ModelConfig) -> Self {
         Self {
-            provider: provider.into(),
-            model: model.into(),
+            provider: config.provider,
+            model: config.model,
             context_window: None,
             system: None,
-            reasoning: None,
+            reasoning: config.reasoning,
+            worker: None,
         }
     }
 }
@@ -270,6 +340,8 @@ pub struct ProviderRegistration {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Approval {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
     pub call: ToolCall,
     /// Why automatic review asked for a person, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +382,7 @@ pub enum ReviewEvent {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerEvent {
     Agent(Event),
+    WorkerWarning(String),
     Item(ServerItem),
     Approval(Approval),
     Review(ReviewEvent),
@@ -532,6 +605,7 @@ mod tests {
             event
         );
         let approval = Approval {
+            subagent: None,
             id: 3,
             call: ToolCall::new("c1", "write", serde_json::json!({})),
             reason: Some("outside the workspace".into()),
@@ -549,6 +623,7 @@ mod tests {
     fn approval_messages_round_trip_without_changing_arguments() {
         let call = ToolCall::new("request", "read", serde_json::json!({"path": "notes"}));
         let event = ServerEvent::Approval(Approval {
+            subagent: None,
             id: 12,
             call,
             reason: None,

@@ -6,6 +6,7 @@ use crate::{
     server::Resolver,
     store::Store,
     title,
+    worker::{self, ChildContext},
     workspace::WorkspaceTools,
 };
 use cait_agent::{
@@ -13,9 +14,10 @@ use cait_agent::{
 };
 use cait_core::{Delta, Model, ModelSource, Role, repair};
 use cait_protocol::{
-    Approval, ClientCommand, CompactionId, CompactionOutcome, CompactionRecord, ServerEvent,
-    ServerExtension, ServerHistory, ServerItem, SessionInfo, SessionOptions, SessionSnapshot,
-    StatusId, StatusRecord, StatusReport, ThreadInfo, TurnOutcome, TurnStatus, WorkspaceInfo,
+    Approval, ClientCommand, CompactionId, CompactionOutcome, CompactionRecord, ModelConfig,
+    PreferenceChange, Preferences, ServerEvent, ServerExtension, ServerHistory, ServerItem,
+    SessionInfo, SessionOptions, SessionSnapshot, StatusId, StatusRecord, StatusReport, ThreadInfo,
+    TurnOutcome, TurnStatus, WorkspaceInfo,
 };
 use std::{
     collections::HashMap,
@@ -53,6 +55,7 @@ pub(crate) struct Attachment {
 }
 
 struct Live {
+    supervisor: cait_agent::Supervisor,
     session_id: u64,
     state: Arc<Mutex<State>>,
     commands: mpsc::UnboundedSender<ClientCommand>,
@@ -68,6 +71,7 @@ impl Drop for Live {
 /// Uncommitted output only. Coalesce tokens rather than retaining every event.
 #[derive(Default)]
 struct Preview {
+    subagents: Option<EventKind>,
     reasoning_requested: bool,
     reasoning: String,
     text: String,
@@ -82,10 +86,18 @@ impl Preview {
                 Delta::Reasoning { text } => self.reasoning.push_str(text),
                 _ => {}
             },
+            EventKind::SubagentActivity { instances, .. } => {
+                self.subagents = (!instances.is_empty()).then(|| kind.clone());
+            }
             EventKind::Committed { .. }
             | EventKind::TurnStarted { .. }
             | EventKind::TurnFinished { .. }
-            | EventKind::Idle { .. } => *self = Self::default(),
+            | EventKind::Idle { .. } => {
+                *self = Self {
+                    subagents: self.subagents.take(),
+                    ..Self::default()
+                };
+            }
             _ => {}
         }
     }
@@ -93,6 +105,9 @@ impl Preview {
     fn replay(&self, id: ThreadId) -> Vec<ServerEvent> {
         let mut events = Vec::new();
         let mut push = |kind| events.push(ServerEvent::Agent(Event::new(id, kind)));
+        if let Some(activity) = &self.subagents {
+            push(activity.clone());
+        }
         if self.reasoning_requested {
             push(EventKind::ReasoningRequested);
         }
@@ -111,6 +126,7 @@ impl Preview {
 }
 
 struct State {
+    worker_warning: Option<String>,
     active: bool,
     preview: Preview,
     auto_approve: Arc<AtomicBool>,
@@ -293,6 +309,67 @@ impl Sessions {
         Ok(())
     }
 
+    pub fn update_preferences(&self, change: PreferenceChange) -> io::Result<Preferences> {
+        match &change {
+            PreferenceChange::Model(config)
+            | PreferenceChange::Favourite(config)
+            | PreferenceChange::Worker(Some(config)) => {
+                worker::resolve(&self.server, config)?;
+            }
+            PreferenceChange::Worker(None) | PreferenceChange::Unfavourite(_) => (),
+        }
+        self.store.update_preferences(change)
+    }
+
+    pub fn stop_worker(&self, id: ThreadId, name: &str) -> io::Result<()> {
+        let live = self.live.lock().unwrap();
+        let thread = live
+            .get(&id)
+            .ok_or_else(|| io::Error::other("thread is not attached"))?;
+        thread
+            .supervisor
+            .stop_worker(name)
+            .map_err(io::Error::other)
+    }
+
+    /// Serialize with parent settings writes. Install only after saving.
+    pub fn set_worker(&self, id: ThreadId, config: Option<ModelConfig>) -> io::Result<ThreadInfo> {
+        let role = config
+            .as_ref()
+            .map(|config| worker::resolve(&self.server, config))
+            .transpose()?;
+        let state = self
+            .live
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|t| t.state.clone())
+            .ok_or_else(|| io::Error::other("attach to the thread first"))?;
+        let writes = state.lock().unwrap().writes.clone();
+        let _guard = writes.blocking_lock();
+        let live = self.live.lock().unwrap();
+        let thread = live
+            .get(&id)
+            .filter(|t| Arc::ptr_eq(&state, &t.state))
+            .ok_or_else(|| io::Error::other("thread reopened; reconnect first"))?;
+        let install = thread
+            .supervisor
+            .prepare_subagents(role)
+            .map_err(io::Error::other)?;
+        let mut options = state.lock().unwrap().snapshot.options.clone();
+        options.worker = config;
+        self.store.save(id, Some(&options), None, &[])?;
+        install();
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot.options = options;
+            state.worker_warning = None;
+        }
+        let info = self.store.thread(id)?;
+        broadcast_thread(&live, &info, false);
+        Ok(info)
+    }
+
     pub fn fork_thread(&self, id: ThreadId) -> io::Result<ThreadInfo> {
         self.store.fork_thread(id)
     }
@@ -335,53 +412,83 @@ impl Sessions {
                 .resolve_model(&options.provider, &options.model)
                 .map_err(io::Error::other)
         };
-        let (session, thread, mut snapshot, model, bound) = match (id, options) {
-            (Some(id), None) if session_id.is_none() => {
-                if let Some(thread) = live.get(&id)
-                    && !thread.pump.is_finished()
-                {
-                    return Ok(thread.attach());
+        let (session, thread, mut snapshot, model, bound, worker_role, worker_warning) =
+            match (id, options) {
+                (Some(id), None) if session_id.is_none() => {
+                    if let Some(thread) = live.get(&id)
+                        && !thread.pump.is_finished()
+                    {
+                        return Ok(thread.attach());
+                    }
+                    let thread = self.store.thread(id)?;
+                    let mut snapshot = self.store.load(id)?;
+                    reconcile_thread(&self.store, &mut snapshot)?;
+                    let model = resolve(&snapshot.options)?;
+                    let session = self.store.session(thread.session_id)?;
+                    let bound = self.workspace_tools(Some(&session))?;
+                    // Unavailable workers must not block access to existing history.
+                    let (worker_role, warning) = match snapshot
+                        .options
+                        .worker
+                        .as_ref()
+                        .map(|c| worker::resolve(&self.server, c))
+                        .transpose()
+                    {
+                        Ok(role) => (role, None),
+                        Err(e) => (
+                            None,
+                            Some(format!(
+                                "Worker unavailable: {e}. Choose /worker to change or disable it."
+                            )),
+                        ),
+                    };
+                    (
+                        session,
+                        thread,
+                        snapshot,
+                        model,
+                        bound,
+                        worker_role,
+                        warning,
+                    )
                 }
-                let thread = self.store.thread(id)?;
-                let mut snapshot = self.store.load(id)?;
-                reconcile_thread(&self.store, &mut snapshot)?;
-                let model = resolve(&snapshot.options)?;
-                let session = self.store.session(thread.session_id)?;
-                let bound = self.workspace_tools(Some(&session))?;
-                (session, thread, snapshot, model, bound)
-            }
-            (None, Some(options)) => {
-                let model =
-                    crate::server::require_agent(resolve(&options)?).map_err(io::Error::other)?;
-                let session = session_id.map(|id| self.store.session(id)).transpose()?;
-                let bound = self.workspace_tools(session.as_ref())?;
-                let web = session_id
-                    .is_none()
-                    .then(|| self.server.registry.web_backend())
-                    .transpose()?;
-                let thread = self
-                    .store
-                    .create_thread_with_web(session_id, options, web)?;
-                let session = match session {
-                    Some(session) => session,
-                    None => self.store.session(thread.session_id)?,
-                };
-                let snapshot = SessionSnapshot {
-                    id: thread.id,
-                    options: thread.options.clone(),
-                    history: ServerHistory::default(),
-                    turn: TurnStatus::default(),
-                    pending: vec![],
-                };
-                (session, thread, snapshot, model, bound)
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected a thread ID or new thread options",
-                ));
-            }
-        };
+                (None, Some(options)) => {
+                    let worker_role = options
+                        .worker
+                        .as_ref()
+                        .map(|c| worker::resolve(&self.server, c))
+                        .transpose()?;
+                    let model = crate::server::require_agent(resolve(&options)?)
+                        .map_err(io::Error::other)?;
+                    let session = session_id.map(|id| self.store.session(id)).transpose()?;
+                    let bound = self.workspace_tools(session.as_ref())?;
+                    let web = session_id
+                        .is_none()
+                        .then(|| self.server.registry.web_backend())
+                        .transpose()?;
+                    let thread = self
+                        .store
+                        .create_thread_with_web(session_id, options, web)?;
+                    let session = match session {
+                        Some(session) => session,
+                        None => self.store.session(thread.session_id)?,
+                    };
+                    let snapshot = SessionSnapshot {
+                        id: thread.id,
+                        options: thread.options.clone(),
+                        history: ServerHistory::default(),
+                        turn: TurnStatus::default(),
+                        pending: vec![],
+                    };
+                    (session, thread, snapshot, model, bound, worker_role, None)
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected a thread ID or new thread options",
+                    ));
+                }
+            };
         snapshot.options.context_window = model.spec().context_window;
         let id = snapshot.id;
         let titles = Titles::new(self, thread.fork_point, &snapshot);
@@ -391,6 +498,7 @@ impl Sessions {
         let history = snapshot.messages();
         let checkpoint = snapshot.checkpoint();
         let state = Arc::new(Mutex::new(State {
+            worker_warning,
             active: false,
             auto_approve: auto_approve.clone(),
             titles,
@@ -482,6 +590,9 @@ impl Sessions {
         )));
         let config = self.server.config();
         let mut builder = Agent::builder(model)
+            .worker_tools()
+            .subagents(worker_role)
+            .max_subagents(config.max_workers)
             .limits(TurnLimits {
                 max_rounds: config.max_turns,
                 max_duration: config.max_duration.map(Duration::from_secs),
@@ -494,17 +605,20 @@ impl Sessions {
             }))
             .tools(tools)
             .system(context.system(&persona, &agents))
+            .subagent_context(Arc::new(ChildContext(agents)))
             .context(context);
         if let Some(level) = options.reasoning {
             builder = builder.reasoning(level);
         }
         let handle = builder
-            .build()
+            .try_build()
+            .map_err(io::Error::other)?
             .with_id(id)
             .with_history(history)
             .with_checkpoint(checkpoint)
             .spawn();
         let (commands, input) = mpsc::unbounded_channel();
+        let supervisor = handle.supervisor().clone();
         let pump = tokio::spawn(run(
             handle,
             input,
@@ -514,6 +628,7 @@ impl Sessions {
             Arc::downgrade(&self.live),
         ));
         let thread = Live {
+            supervisor,
             session_id: session.id,
             state,
             commands,
@@ -583,7 +698,12 @@ impl Live {
             snapshot: state.snapshot.clone(),
             commands: self.commands.clone(),
             // Capture the prefix and subscribe under the same lock as publish.
-            preview: state.preview.replay(state.snapshot.id),
+            preview: state
+                .preview
+                .replay(state.snapshot.id)
+                .into_iter()
+                .chain(state.worker_warning.clone().map(ServerEvent::WorkerWarning))
+                .collect(),
             events: state.events.subscribe(),
             pending: state.pending.values().map(|r| r.approval.clone()).collect(),
         }
@@ -597,7 +717,10 @@ impl State {
 
     fn request(&mut self, request: ApprovalRequest) {
         let id = request.approval.id;
-        if !request.reply.is_closed() && !self.pending.contains_key(&id) {
+        if !request.cancel.is_cancelled()
+            && !request.reply.is_closed()
+            && !self.pending.contains_key(&id)
+        {
             self.send(ServerEvent::Approval(request.approval.clone()));
             self.pending.insert(id, request);
         }
@@ -613,7 +736,7 @@ impl State {
     fn publish(&mut self, event: Event) {
         self.preview.update(&event.kind);
         self.pending.retain(|&id, request| {
-            if request.reply.is_closed() {
+            if request.cancel.is_cancelled() || request.reply.is_closed() {
                 let _ = self.events.send(Arc::new(ServerEvent::Settled(id)));
                 false
             } else {
@@ -688,7 +811,9 @@ impl Titles {
         }
         let model = sessions.server.config().title_model.clone();
         let generate = model != crate::config::TitleModel::Disabled
-            && !history.iter().any(|message| message.role == Role::User);
+            && !history
+                .iter()
+                .any(|message| message.role == Role::User && !message.subagent_report);
         Some(Self {
             fork_point,
             generator: generate.then(|| title::Generator {
@@ -869,13 +994,16 @@ async fn run(
                 }
                 let writes = state.lock().unwrap().writes.clone();
                 let guard = writes.lock().await;
+                if matches!(event.kind, EventKind::Configured { .. }) {
+                    options.worker.clone_from(&state.lock().unwrap().snapshot.options.worker);
+                }
                 if let Err(error) = persist(&store, &event, &mut options, &mut turn).await {
                     drop(guard);
                     break Some(Event::new(id, EventKind::Failed {
                         error: format!("session save failed: {error}"),
                     }));
                 }
-                let user = matches!(&event.kind, EventKind::Committed { content } if content.role == Role::User);
+                let user = matches!(&event.kind, EventKind::Committed { content } if content.role == Role::User && !content.subagent_report);
                 let update_title = {
                     let mut state = state.lock().unwrap();
                     state.publish(event);
@@ -961,6 +1089,9 @@ async fn run(
         state.lock().unwrap().publish(event);
     }
 }
+
+#[cfg(test)]
+mod workers;
 
 #[cfg(test)]
 mod tests {

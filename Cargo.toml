@@ -54,6 +54,11 @@ cait-core.workspace = true
 cait-providers.workspace = true
 cait-server.workspace = true
 clap.workspace = true
-futures-util.workspace = true
+ron.workspace = true
+tempfile.workspace = true
+time = "0.3"
 libc.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+cait-core = { workspace = true, features = ["testing"] }

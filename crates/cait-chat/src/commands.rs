@@ -1,6 +1,5 @@
 use std::{future::Future, ops::Range, pin::Pin};
 
-use cait_core::Reasoning;
 use pulldown_cmark::{Event, Parser, Tag};
 
 use crate::{Result, app::App, menu::Page};
@@ -172,14 +171,6 @@ fn parse_model(args: &str) -> Result<(Option<String>, String)> {
     Ok((provider.map(str::to_owned), name.into()))
 }
 
-fn parse_reasoning(args: &str) -> Result<Reasoning> {
-    let level = Reasoning::parse(args).map_err(|error| format!("/reasoning: {error}"))?;
-    if level == Reasoning::Budget(0) {
-        return Err("Use /reasoning off or a positive token budget".into());
-    }
-    Ok(level)
-}
-
 command! {
     add_provider {
         name: "provider",
@@ -214,7 +205,7 @@ command! {
             app.open_page(Page::Model).await
         } else {
             let (provider, name) = parse_model(args)?;
-            app.set_model(provider, name).await
+            app.select_id(false, provider, name).await
         }
     }
 }
@@ -232,22 +223,32 @@ command! {
 }
 
 command! {
-    reasoning {
-        name: "reasoning",
-        hint: "Set effort or token budget · /reasoning [level]",
-        args: optional,
+    theme {
+        name: "theme",
+        hint: "Choose a color theme",
+        args: none,
     }
 
-    async fn run(app, args) {
-        if args.is_empty() {
-            app.open_page(Page::Reasoning).await
-        } else {
-            let level = parse_reasoning(args)?;
-            app.set_reasoning(level).await
-        }
+    async fn run(app, _args) {
+        app.open_page(Page::Theme).await
     }
 }
 
+command! {
+    worker {
+        name: "worker",
+        hint: "Choose worker model and reasoning, or None",
+        args: optional,
+    }
+    async fn run(app, args) {
+        if args.is_empty() { app.open_page(Page::Worker).await }
+        else if args.eq_ignore_ascii_case("none") { app.apply_worker(None).await }
+        else {
+            let (provider, name) = parse_model(args)?;
+            app.select_id(true, provider, name).await
+        }
+    }
+}
 command! {
     workspaces {
         name: "workspaces",
@@ -281,6 +282,18 @@ command! {
 
     async fn run(app, _args) {
         app.open_page(Page::Sessions).await
+    }
+}
+
+command! {
+    workers {
+        name: "workers",
+        hint: "View and stop workers",
+        args: none,
+    }
+
+    async fn run(app, _args) {
+        app.open_page(Page::Workers).await
     }
 }
 
@@ -576,7 +589,8 @@ pub mod session_list {
         &super::model,
         &super::add_provider,
         &super::auto_approve,
-        &super::reasoning,
+        &super::theme,
+        &super::worker,
         &super::workspaces,
         &super::back,
         &super::sessions,
@@ -594,11 +608,13 @@ pub mod chat {
         &super::model,
         &super::add_provider,
         &super::auto_approve,
-        &super::reasoning,
+        &super::theme,
+        &super::worker,
         &super::workspaces,
         &super::back,
         &super::sessions,
         &super::threads,
+        &super::workers,
         &super::fork,
         &super::title,
         &super::new,
@@ -656,23 +672,17 @@ mod tests {
         let title_invocation = commands.parse("foo bar /title Foo bar baz", &[]).unwrap();
         assert_eq!(title_invocation.start, "foo bar ".len());
         assert_eq!(parse_title(&title_invocation.args).unwrap(), "Foo bar baz");
-        for text in [
-            "foo bar /reasoning baz",
-            "foo bar /reasoning high /quit",
-            "/model a b",
-            "/title",
-        ] {
+        for text in ["/model a b", "/title"] {
             let invalid = commands.parse(text, &[]).unwrap();
             let valid = match invalid.command.name {
-                "reasoning" => parse_reasoning(&invalid.args).is_ok(),
                 "model" => parse_model(&invalid.args).is_ok(),
                 "title" => parse_title(&invalid.args).is_ok(),
                 other => panic!("unexpected command {other}"),
             };
             assert!(!valid, "{text}");
         }
-        assert_eq!(parse_reasoning("high").unwrap(), Reasoning::High);
-        assert!(parse_reasoning("0").is_err());
+        assert!(commands.parse("/reasoning high", &[]).is_none());
+        assert!(commands.parse("/subagents", &[]).is_none());
     }
 
     #[test]
@@ -692,7 +702,8 @@ mod tests {
         let chat_commands = &chat::COMMANDS;
         let list_commands = &session_list::COMMANDS;
         for name in [
-            "threads", "fork", "title", "status", "dump", "compact", "steer", "retry", "queue",
+            "threads", "workers", "fork", "title", "status", "dump", "compact", "steer", "retry",
+            "queue",
         ] {
             assert!(chat_commands.lookup(name).is_some(), "{name}");
             assert!(list_commands.lookup(name).is_none(), "{name}");
@@ -704,7 +715,7 @@ mod tests {
         for name in [
             "model",
             "auto-approve",
-            "reasoning",
+            "worker",
             "workspaces",
             "back",
             "sessions",
