@@ -357,6 +357,10 @@ impl Input {
         self.goal = Some(x);
     }
 
+    pub(crate) fn copy(&mut self, text: String) -> bool {
+        self.clipboard().is_some_and(|c| c.set_text(text).is_ok())
+    }
+
     fn clipboard(&mut self) -> Option<&mut Clipboard> {
         if self.clipboard.is_none() {
             self.clipboard = Clipboard::new().ok();
@@ -387,9 +391,7 @@ impl Input {
             }
             Char('c' | 'C' | 'x' | 'X') if ctrl && selected => {
                 let text = self.draft.expanded(selection);
-                if self.clipboard().is_some_and(|c| c.set_text(text).is_ok())
-                    && matches!(key.code, Char('x' | 'X'))
-                {
+                if self.copy(text) && matches!(key.code, Char('x' | 'X')) {
                     self.insert("");
                 }
             }

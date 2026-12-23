@@ -92,6 +92,14 @@ impl Server {
         self
     }
 
+    pub(crate) fn resolve_agent(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> cait_core::Result<Arc<dyn Model>> {
+        require_agent(self.resolve_model(provider, model)?)
+    }
+
     pub(crate) fn resolve_model(
         &self,
         provider: &str,
@@ -195,4 +203,15 @@ mod tests {
         server.reload().unwrap();
         assert_eq!(server.config().version, 7);
     }
+}
+
+pub(crate) fn require_agent(model: Arc<dyn Model>) -> cait_core::Result<Arc<dyn Model>> {
+    if !model.spec().tools {
+        return Err(cait_core::ModelError::BadModel {
+            model: model.spec().name.clone(),
+            message: "agent sessions require tool calling; use ask for text-only completions"
+                .into(),
+        });
+    }
+    Ok(model)
 }

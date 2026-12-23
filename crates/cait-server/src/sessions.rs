@@ -11,7 +11,7 @@ use crate::{
 use cait_agent::{
     Agent, Event, EventKind, HistoryItem, IdleReason, ThreadHandle, ThreadId, TurnLimits,
 };
-use cait_core::{Model, ModelSource, Role, repair};
+use cait_core::{Delta, Model, ModelSource, Role, repair};
 use cait_protocol::{
     Approval, ClientCommand, CompactionId, CompactionOutcome, CompactionRecord, ServerEvent,
     ServerExtension, ServerHistory, ServerItem, SessionInfo, SessionOptions, SessionSnapshot,
@@ -49,6 +49,7 @@ pub(crate) struct Attachment {
     pub commands: mpsc::UnboundedSender<ClientCommand>,
     pub events: broadcast::Receiver<Arc<ServerEvent>>,
     pub pending: Vec<Approval>,
+    pub preview: Vec<ServerEvent>,
 }
 
 struct Live {
@@ -64,8 +65,54 @@ impl Drop for Live {
     }
 }
 
+/// Uncommitted output only. Coalesce tokens rather than retaining every event.
+#[derive(Default)]
+struct Preview {
+    reasoning_requested: bool,
+    reasoning: String,
+    text: String,
+}
+
+impl Preview {
+    fn update(&mut self, kind: &EventKind) {
+        match kind {
+            EventKind::ReasoningRequested => self.reasoning_requested = true,
+            EventKind::Delta { delta } => match delta {
+                Delta::Text { text } => self.text.push_str(text),
+                Delta::Reasoning { text } => self.reasoning.push_str(text),
+                _ => {}
+            },
+            EventKind::Committed { .. }
+            | EventKind::TurnStarted { .. }
+            | EventKind::TurnFinished { .. }
+            | EventKind::Idle { .. } => *self = Self::default(),
+            _ => {}
+        }
+    }
+
+    fn replay(&self, id: ThreadId) -> Vec<ServerEvent> {
+        let mut events = Vec::new();
+        let mut push = |kind| events.push(ServerEvent::Agent(Event::new(id, kind)));
+        if self.reasoning_requested {
+            push(EventKind::ReasoningRequested);
+        }
+        if !self.reasoning.is_empty() {
+            push(EventKind::Delta {
+                delta: Delta::reasoning(&self.reasoning),
+            });
+        }
+        if !self.text.is_empty() {
+            push(EventKind::Delta {
+                delta: Delta::text(&self.text),
+            });
+        }
+        events
+    }
+}
+
 struct State {
     active: bool,
+    preview: Preview,
     auto_approve: Arc<AtomicBool>,
     titles: Option<Titles>,
     snapshot: SessionSnapshot,
@@ -95,7 +142,7 @@ impl ModelSource for Models {
             Some((provider, model)) => (provider.to_owned(), model.to_owned()),
             None => (current.clone(), name.to_owned()),
         };
-        let resolved = (self.resolve)(&provider, &model)?;
+        let resolved = crate::server::require_agent((self.resolve)(&provider, &model)?)?;
         *self.identity.lock().unwrap() = ModelIdentity {
             provider: provider.clone(),
             model,
@@ -108,7 +155,7 @@ impl ModelSource for Models {
 impl Sessions {
     pub fn new(server: Server) -> io::Result<Self> {
         Ok(Self {
-            store: Arc::new(Store::open(server.config_dir())?),
+            store: server.registry.store.clone(),
             server,
             live: Arc::default(),
         })
@@ -304,10 +351,17 @@ impl Sessions {
                 (session, thread, snapshot, model, bound)
             }
             (None, Some(options)) => {
-                let model = resolve(&options)?;
+                let model =
+                    crate::server::require_agent(resolve(&options)?).map_err(io::Error::other)?;
                 let session = session_id.map(|id| self.store.session(id)).transpose()?;
                 let bound = self.workspace_tools(session.as_ref())?;
-                let thread = self.store.create_thread(session_id, options)?;
+                let web = session_id
+                    .is_none()
+                    .then(|| self.server.registry.web_backend())
+                    .transpose()?;
+                let thread = self
+                    .store
+                    .create_thread_with_web(session_id, options, web)?;
                 let session = match session {
                     Some(session) => session,
                     None => self.store.session(thread.session_id)?,
@@ -341,6 +395,7 @@ impl Sessions {
             auto_approve: auto_approve.clone(),
             titles,
             snapshot,
+            preview: Preview::default(),
             events: broadcast::channel(1024).0,
             pending: HashMap::new(),
             writes: Arc::new(tokio::sync::Mutex::new(())),
@@ -390,15 +445,26 @@ impl Sessions {
         let external = bound.as_ref().and_then(|tools| tools.external.clone());
         let inner = bound.map_or_else(|| (self.server.executor)(id), |tools| tools.local);
         let events = state.lock().unwrap().events.clone();
-        let tools = Arc::new(Reviewed::new(
-            inner,
-            managed,
-            external,
-            auto_approve.clone(),
-            messages,
-            review,
-            events,
-        ));
+        let web = match self.store.web_backend(session.id)?.as_deref() {
+            None => None,
+            Some("generic") => Some(cait_tools::web::tools(None)),
+            Some("deepseek") => Some(cait_tools::web::tools(Some(self.server.registry.clone()))),
+            Some(_) => return Err(io::Error::other("unknown web backend")),
+        }
+        .transpose()
+        .map_err(io::Error::other)?;
+        let tools = Arc::new(
+            Reviewed::new(
+                inner,
+                managed,
+                external,
+                auto_approve.clone(),
+                messages,
+                review,
+                events,
+            )
+            .with_web(web),
+        );
         // The system prompt is the client's, else the operator's `prompt.md`,
         // else cait's own. User and workspace AGENTS.md follow the persona,
         // and the environment block always comes last: it is fact about the
@@ -516,6 +582,8 @@ impl Live {
             active: state.active,
             snapshot: state.snapshot.clone(),
             commands: self.commands.clone(),
+            // Capture the prefix and subscribe under the same lock as publish.
+            preview: state.preview.replay(state.snapshot.id),
             events: state.events.subscribe(),
             pending: state.pending.values().map(|r| r.approval.clone()).collect(),
         }
@@ -543,6 +611,7 @@ impl State {
     }
 
     fn publish(&mut self, event: Event) {
+        self.preview.update(&event.kind);
         self.pending.retain(|&id, request| {
             if request.reply.is_closed() {
                 let _ = self.events.send(Arc::new(ServerEvent::Settled(id)));
@@ -618,8 +687,8 @@ impl Titles {
             return None;
         }
         let model = sessions.server.config().title_model.clone();
-        let generate =
-            model != crate::config::TitleModel::Disabled && !history.iter().any(title::is_reply);
+        let generate = model != crate::config::TitleModel::Disabled
+            && !history.iter().any(|message| message.role == Role::User);
         Some(Self {
             fork_point,
             generator: generate.then(|| title::Generator {
@@ -629,34 +698,33 @@ impl Titles {
         })
     }
 
-    fn start_generation(
-        &mut self,
-        snapshot: &SessionSnapshot,
-        store: &Arc<Store>,
-        live: &Weak<Threads>,
-    ) {
-        let messages = snapshot.messages();
-        let Some(history) = messages.get(self.fork_point..) else {
-            return;
+    // Run on the blocking pool after committing a user message. Publish the
+    // provisional title first, even when the title model responds immediately.
+    fn update(state: Arc<Mutex<State>>, store: Arc<Store>, live: Weak<Threads>) {
+        let (id, provisional, task) = {
+            let mut state = state.lock().unwrap();
+            let State {
+                titles, snapshot, ..
+            } = &mut *state;
+            let Some(titles) = titles else { return };
+            let messages = snapshot.messages();
+            let history = &messages[titles.fork_point..];
+            let task = titles.generator.take().and_then(|generator| {
+                let prompt = title::prompt(history.last()?)?;
+                Some((generator, snapshot.options.clone(), prompt))
+            });
+            (snapshot.id, title::generate(history), task)
         };
-        if !history.last().is_some_and(title::is_reply) {
-            return;
+        if let Some(text) = provisional {
+            publish_title(&store, &live, id, &text, false);
         }
-        let Some(generator) = self.generator.take() else {
-            return;
-        };
-        let Some(exchange) = title::exchange(history) else {
-            return;
-        };
-        let id = snapshot.id;
-        let options = snapshot.options.clone();
-        let store = store.clone();
-        let live = live.clone();
-        tokio::spawn(async move {
-            if let Some(text) = generator.complete(options, exchange).await {
-                spawn_blocking(move || publish_title(&store, &live, id, &text, true));
-            }
-        });
+        if let Some((generator, options, prompt)) = task {
+            tokio::spawn(async move {
+                if let Some(text) = generator.complete(options, prompt).await {
+                    spawn_blocking(move || publish_title(&store, &live, id, &text, true));
+                }
+            });
+        }
     }
 }
 
@@ -808,31 +876,17 @@ async fn run(
                     }));
                 }
                 let user = matches!(&event.kind, EventKind::Committed { content } if content.role == Role::User);
-                let complete = matches!(event.kind, EventKind::Idle { reason: IdleReason::TurnComplete });
-                let provisional = {
+                let update_title = {
                     let mut state = state.lock().unwrap();
                     state.publish(event);
-                    let State { titles, snapshot, .. } = &mut *state;
-                    if complete && let Some(titles) = titles {
-                        titles.start_generation(snapshot, &store, &live);
-                    }
-                    titles.as_ref().filter(|_| user).map(|titles| titles.fork_point)
+                    user && state.titles.is_some()
                 };
                 drop(guard);
-                if let Some(fork_point) = provisional {
+                if update_title {
                     let store = store.clone();
                     let live = live.clone();
                     let state = state.clone();
-                    let _ = spawn_blocking(move || {
-                        let text = {
-                            let state = state.lock().unwrap();
-                            let messages = state.snapshot.messages();
-                            title::generate(&messages[fork_point..])
-                        };
-                        if let Some(text) = text {
-                            publish_title(&store, &live, id, &text, false);
-                        }
-                    }).await;
+                    let _ = spawn_blocking(move || Titles::update(state, store, live)).await;
                 }
             }
             Some(request) = approvals.recv() => state.lock().unwrap().request(request),
@@ -915,6 +969,33 @@ mod tests {
     use cait_core::{Message, Script, ScriptedModel, ToolCall};
     use serde_json::json;
     use tokio::time::timeout;
+
+    #[test]
+    fn preview_replays_only_uncommitted_output() {
+        let mut preview = Preview::default();
+        let id = ThreadId::from(1);
+        for text in ["hello", " world"] {
+            preview.update(&EventKind::Delta {
+                delta: Delta::text(text),
+            });
+        }
+        let replay = preview.replay(id);
+        assert_eq!(replay.len(), 1);
+        let ServerEvent::Agent(event) = &replay[0] else {
+            panic!("expected agent event");
+        };
+        assert_eq!(event.thread, id);
+        assert_eq!(
+            event.kind,
+            EventKind::Delta {
+                delta: Delta::text("hello world")
+            }
+        );
+        preview.update(&EventKind::Committed {
+            content: Message::assistant("final"),
+        });
+        assert!(preview.replay(id).is_empty());
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
@@ -1030,6 +1111,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         crate::Config {
             coding_workspace: Some(root.path().to_owned()),
+            title_model: crate::config::TitleModel::Disabled,
             ..Default::default()
         }
         .save(&dir.path().join(crate::Config::FILE_NAME))

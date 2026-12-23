@@ -45,6 +45,7 @@ struct Route<'a> {
 
 /// The policy wrapper around a thread's tool executor.
 pub(crate) struct Reviewed {
+    web: Option<cait_core::Toolbox>,
     inner: Arc<dyn ToolExecutor>,
     managed: bool,
     external: Option<Arc<ExternalFiles>>,
@@ -65,6 +66,7 @@ impl Reviewed {
         events: broadcast::Sender<Arc<ServerEvent>>,
     ) -> Self {
         Self {
+            web: None,
             inner,
             managed,
             external,
@@ -75,14 +77,41 @@ impl Reviewed {
         }
     }
 
+    pub(crate) fn with_web(mut self, web: Option<cait_core::Toolbox>) -> Self {
+        self.web = web;
+        self
+    }
+
     fn reviewed(name: &str) -> bool {
         matches!(
             name,
-            "read" | "write" | "edit" | "view_image" | "bash" | "host_info" | "skill"
+            "read"
+                | "write"
+                | "edit"
+                | "view_image"
+                | "bash"
+                | "host_info"
+                | "skill"
+                | "web_fetch"
+                | "web_search"
         )
     }
 
     fn route(&self, call: &mut ToolCall) -> Result<Route<'_>, ToolError> {
+        if let Some(web) = &self.web
+            && web.get(&call.name).is_some()
+        {
+            cait_tools::web::validate(&call.name, &call.arguments)?;
+            return Ok(Route {
+                executor: web,
+                gate: Gate::AutoOrHuman,
+                reason: if web.get("web_search").is_some() {
+                    "Web request via DeepSeek"
+                } else {
+                    "Direct HTTP request"
+                },
+            });
+        }
         if !self.managed {
             return Ok(Route {
                 executor: self.inner.as_ref(),
@@ -285,6 +314,16 @@ impl Reviewed {
             }
         }
         if human {
+            if self
+                .web
+                .as_ref()
+                .is_some_and(|web| web.get(&call.name).is_some())
+            {
+                reason = Some(match reason {
+                    Some(detail) => format!("{}. Reviewer: {detail}", route.reason),
+                    None => route.reason.to_owned(),
+                });
+            }
             match self.approve(call, ctx, APPROVAL_TIMEOUT, reason).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -305,7 +344,12 @@ impl Reviewed {
 #[async_trait::async_trait]
 impl ToolExecutor for Reviewed {
     fn specs(&self) -> Vec<ToolSpec> {
-        self.inner.specs()
+        let mut specs = self.inner.specs();
+        if let Some(web) = &self.web {
+            specs.retain(|s| web.get(&s.name).is_none());
+            specs.extend(web.specs());
+        }
+        specs
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolResult {
@@ -451,6 +495,47 @@ mod tests {
             }
         }
         found
+    }
+
+    struct NoKey;
+
+    #[async_trait::async_trait]
+    impl cait_tools::web::DeepSeekKey for NoKey {
+        async fn key(&self) -> Result<String, ToolError> {
+            Err(ToolError::failed("key requested after approval"))
+        }
+    }
+
+    #[tokio::test]
+    async fn web_approval_precedes_credentials_and_network() {
+        let ctx = ToolContext::default();
+        let fetch = ToolCall::new("f", "web_fetch", json!({"url":"https://docs.rs/"}));
+        let search = ToolCall::new("s", "web_search", json!({"query":"docs"}));
+        let (tools, mut pending, _) = reviewed(false, None);
+        let tools = tools.with_web(Some(cait_tools::web::tools(None).unwrap()));
+        assert!(tools.execute(&search, &ctx).await.is_denied());
+        let (result, approval) = tokio::join!(
+            tools.execute(&fetch, &ctx),
+            expect_approval(&mut pending, false)
+        );
+        assert!(result.is_denied());
+        assert_eq!(approval.reason.as_deref(), Some("Direct HTTP request"));
+
+        for call in [&fetch, &search] {
+            for permitted in [false, true] {
+                let (tools, mut pending, _) =
+                    reviewed(true, Some(if permitted { allow() } else { deny() }));
+                let tools =
+                    tools.with_web(Some(cait_tools::web::tools(Some(Arc::new(NoKey))).unwrap()));
+                let result = tools.execute(call, &ctx).await;
+                assert_eq!(result.is_denied(), !permitted);
+                assert_eq!(
+                    result.text().contains("key requested after approval"),
+                    permitted
+                );
+                assert!(pending.try_recv().is_err());
+            }
+        }
     }
 
     #[tokio::test]

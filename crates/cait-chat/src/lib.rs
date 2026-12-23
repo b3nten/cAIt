@@ -4,6 +4,7 @@ mod highlight;
 mod input;
 mod markdown;
 mod menu;
+mod provider;
 #[cfg(test)]
 mod tests;
 mod transcript;
@@ -46,7 +47,11 @@ impl Drop for Screen {
     }
 }
 
-pub async fn run(client: Client, options: SessionOptions) -> Result<()> {
+pub async fn run(
+    client: Client,
+    options: SessionOptions,
+    new_session: Option<String>,
+) -> Result<()> {
     if !io::stdin().is_terminal() || !stdout().is_terminal() {
         return Err(
             "Chat needs an interactive terminal. For a single prompt, use cait ask.".into(),
@@ -54,7 +59,7 @@ pub async fn run(client: Client, options: SessionOptions) -> Result<()> {
     }
     let workspace = client.create_workspace(std::env::current_dir()?).await?;
     let mut app = App::new(client, options, workspace);
-    app.show_sessions().await?;
+    app.start(new_session).await?;
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(
@@ -109,6 +114,10 @@ pub async fn run(client: Client, options: SessionOptions) -> Result<()> {
                 if let Err(error) = result {
                     app.error(error.to_string());
                 }
+                dirty = true;
+            }
+            result = async { app.registration.as_mut().unwrap().advance(&app.client).await }, if app.registration.is_some() => {
+                app.registration_result(result);
                 dirty = true;
             }
             result = async { app.status.as_mut().unwrap().await }, if app.status_pending() => {

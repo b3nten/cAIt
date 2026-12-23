@@ -2,10 +2,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cait_agent::Agent;
-use cait_core::{
-    Tool, ToolContext, ToolError, ToolOutput, ToolSpec, Toolbox,
-    model::genai::{GenaiModel, Provider},
-};
+use cait_core::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec, Toolbox};
+use cait_providers::{ProviderId, ProviderModel};
 use serde_json::{Value, json};
 
 struct Calendar {
@@ -29,7 +27,7 @@ impl Tool for Calendar {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = GenaiModel::new(Provider::deepseek(), "deepseek-chat")?;
+    let model = ProviderModel::new(ProviderId::DeepSeek.config(), "deepseek-chat")?;
     let mut tools = Toolbox::new();
     tools.insert(Box::new(Calendar {
         events: vec!["10:00 Design review".into(), "12:30 Lunch with Sam".into()],

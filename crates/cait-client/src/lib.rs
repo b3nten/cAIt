@@ -8,8 +8,8 @@ use cait_core::{CompletionRequest, CompletionStream, Model, ModelError, ModelSpe
 pub use cait_protocol::{
     Approval, CancelScope, Checkpoint, ClientCommand, Command, CompactionId, CompactionOutcome,
     CompactionRecord, ConfiguredEntry, Endpoint, Event, EventKind, History, HistoryItem,
-    IdleReason, PendingKind, PendingMessage, ProviderInfo, ProviderRegistration, QueueId,
-    ReviewDecision, ReviewEvent, ServerEvent, ServerExtension, ServerHistory, ServerItem,
+    IdleReason, PendingKind, PendingMessage, ProviderId, ProviderInfo, ProviderRegistration,
+    QueueId, ReviewDecision, ReviewEvent, ServerEvent, ServerExtension, ServerHistory, ServerItem,
     SessionInfo, SessionOptions, SessionSnapshot, SettingsChange, StatusId, StatusRecord,
     StatusReport, ThreadId, ThreadInfo, TurnId, TurnOutcome, TurnStatus, WorkspaceInfo,
 };
@@ -58,9 +58,7 @@ impl Client {
                 return Err(io::Error::other("cait endpoint file must be owner-only").into());
             }
         }
-        Ok(Self(
-            serde_json::from_reader(file).map_err(io::Error::other)?,
-        ))
+        Ok(Self(ron::de::from_reader(file).map_err(io::Error::other)?))
     }
 
     pub fn model(&self, provider: impl Into<String>, name: impl Into<String>) -> RemoteModel {

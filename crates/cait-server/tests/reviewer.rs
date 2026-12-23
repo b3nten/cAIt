@@ -57,6 +57,58 @@ async fn stop(task: JoinHandle<()>) {
     let _ = task.await;
 }
 
+#[tokio::test]
+async fn web_tools_are_chosen_at_session_creation_not_thread_open_or_model_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![
+        Script::says("ok"),
+        Script::says("ok"),
+    ]));
+    let (client, service, _) = serve(dir.path(), None, model.clone(), None).await;
+    let workspace = client.create_workspace(project.path()).await.unwrap();
+    let first = client.create_session(workspace.id, "Before").await.unwrap();
+    stop(service).await;
+
+    // Only exercise discovery: no API or system keychain access.
+    rusqlite::Connection::open(dir.path().join("storage/cait.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO providers (id, registration) VALUES ('deepseek', ?1)",
+            [r#"{"info":{"id":"deepseek","models":["deepseek-flash"]},"account":"fixture"}"#],
+        )
+        .unwrap();
+    let (client, service, _) = serve(dir.path(), None, model.clone(), None).await;
+    let second = client.create_session(workspace.id, "After").await.unwrap();
+    for (session, provider) in [(first.id, "deepseek"), (second.id, "other")] {
+        let mut thread = client
+            .create_thread(session, SessionOptions::new(provider, "test"))
+            .await
+            .unwrap();
+        thread.say("hello").await.unwrap();
+        timeout(Duration::from_secs(8), async {
+            while !matches!(thread.next().await.unwrap().kind, EventKind::Idle { .. }) {}
+        })
+        .await
+        .unwrap();
+    }
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    for (request, deepseek) in requests.iter().zip([false, true]) {
+        let fetch = request
+            .tools
+            .iter()
+            .find(|s| s.name == "web_fetch")
+            .unwrap();
+        assert_eq!(fetch.description.contains("DeepSeek"), deepseek);
+        assert_eq!(
+            request.tools.iter().any(|s| s.name == "web_search"),
+            deepseek
+        );
+    }
+    stop(service).await;
+}
+
 fn called(calls: &Mutex<Vec<(String, String)>>, provider: &str, model: &str) -> usize {
     calls
         .lock()

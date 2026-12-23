@@ -21,7 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::tools::{Image, ToolCall, ToolResult};
+use crate::tools::{Attachment, ToolCall, ToolResult};
 
 /// Who is speaking. `Tool` is a message carrying results, never a turn of its
 /// own: it always answers the message before it.
@@ -48,7 +48,8 @@ pub enum Part {
     Reasoning {
         text: String,
     },
-    Image(Image),
+    #[serde(alias = "image")]
+    Attachment(Attachment),
     /// A call the model wants run, in the order it asked.
     ToolCall(ToolCall),
     /// What a tool answered. Only ever in a [`Role::Tool`] message.
@@ -221,26 +222,15 @@ impl Message {
     }
 
     /// The answers to the calls of the message before it.
-    ///
-    /// Pixels a tool returned ride beside its result as [`Part::Image`], after
-    /// every tool result so providers that require all results in one block
-    /// still see them first. The image is moved out of the result's output so
-    /// the bytes are stored once.
     pub fn answers(results: Vec<ToolResult>) -> Self {
         debug_assert!(
             results.iter().all(|result| !result.id.is_empty()),
             "a tool result must name the call it answers"
         );
-        let mut parts = Vec::with_capacity(results.len());
-        let mut images = Vec::new();
-        for mut result in results {
-            if let Some(image) = result.output.image.take() {
-                images.push(Part::Image(image));
-            }
-            parts.push(Part::ToolResult(result));
-        }
-        parts.extend(images);
-        Self::new(Role::Tool, parts)
+        Self::new(
+            Role::Tool,
+            results.into_iter().map(Part::ToolResult).collect(),
+        )
     }
 
     pub fn with_part(mut self, part: Part) -> Self {
@@ -372,9 +362,28 @@ mod tests {
     }
 
     #[test]
-    fn a_tools_image_rides_beside_its_result_as_a_message_part() {
+    fn old_image_parts_and_tool_outputs_still_deserialize() {
+        let image = serde_json::json!({"media_type":"image/png","data":"AQID"});
+        let mut old = image.clone();
+        old["kind"] = serde_json::json!("image");
+        let Part::Attachment(file) = serde_json::from_value::<Part>(old).unwrap() else {
+            panic!()
+        };
+        let out: ToolOutput =
+            serde_json::from_value(serde_json::json!({"text":"caption", "image":image})).unwrap();
+        assert_eq!(out.attachments, [file]);
+        let encoded = serde_json::to_value(&out).unwrap();
+        assert!(encoded.get("image").is_none());
+        assert_eq!(encoded["attachments"][0]["data"], "AQID");
+        assert_eq!(serde_json::from_value::<ToolOutput>(encoded).unwrap(), out);
+    }
+
+    #[test]
+    fn attachments_stay_with_the_call_that_produced_them() {
         let mut output = ToolOutput::text("[image: pic.png 1KB 4x2]");
-        output.image = Some(Image {
+        output.attachments.push(Attachment {
+            name: None,
+            pages: None,
             media_type: "image/png".to_string(),
             data: vec![1, 2, 3],
         });
@@ -385,11 +394,9 @@ mod tests {
         let results: Vec<_> = answer.tool_results().collect();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].text(), "[image: pic.png 1KB 4x2]");
-        assert!(results[0].output.image.is_none());
-        assert!(matches!(
-            answer.parts.last(),
-            Some(Part::Image(image)) if image.media_type == "image/png" && image.data == [1, 2, 3]
-        ));
+        assert_eq!(answer.parts.len(), 2);
+        assert_eq!(results[0].output.attachments[0].data, [1, 2, 3]);
+        assert!(results[1].output.attachments.is_empty());
         assert!(matches!(answer.parts[0], Part::ToolResult(_)));
         assert!(matches!(answer.parts[1], Part::ToolResult(_)));
     }

@@ -95,9 +95,14 @@ pub struct ToolOutput {
     /// to keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<Diff>,
-    /// An image, for a model that can see one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<Image>,
+    /// Payloads stay associated with this call, even for parallel results.
+    #[serde(
+        default,
+        alias = "image",
+        deserialize_with = "attachments",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub attachments: Vec<Attachment>,
     /// What the tool had before its own limits cut the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<Truncation>,
@@ -117,7 +122,7 @@ impl ToolOutput {
             annotation: None,
             written: Vec::new(),
             diff: None,
-            image: None,
+            attachments: vec![],
             truncated: None,
             exit_code: None,
             duration: Duration::ZERO,
@@ -142,16 +147,52 @@ pub struct Truncation {
     pub original_lines: Option<usize>,
 }
 
-/// An image, as bytes the caller can encode for a provider.
+/// A snapshot of an input file, never a path to reopen during replay.
 ///
 /// The bytes are carried as base64 on the wire so a snapshot stays compact
 /// enough for the server's frame limit instead of turning into a JSON array
 /// of numbers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Image {
+pub struct Attachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
     pub media_type: String,
     #[serde(with = "base64_bytes")]
     pub data: Vec<u8>,
+}
+
+impl Attachment {
+    pub fn new(path: &str, media_type: &str, data: Vec<u8>) -> Self {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned());
+        Self {
+            name,
+            media_type: media_type.into(),
+            data,
+            pages: None,
+        }
+    }
+
+    pub fn is_pdf(&self) -> bool {
+        self.media_type == "application/pdf"
+    }
+}
+
+// Old ToolFinished events stored one `image` instead of an array.
+fn attachments<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Attachment>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Many(Vec<Attachment>),
+        One(Option<Attachment>),
+    }
+    Ok(match Wire::deserialize(d)? {
+        Wire::Many(items) => items,
+        Wire::One(item) => item.into_iter().collect(),
+    })
 }
 
 mod base64_bytes {
@@ -291,13 +332,15 @@ mod tests {
 
     #[test]
     fn image_bytes_round_trip_as_base64_on_the_wire() {
-        let image = Image {
+        let image = Attachment {
+            name: None,
+            pages: None,
             media_type: "image/png".into(),
             data: vec![0, 1, 254, 255],
         };
         let value = serde_json::to_value(&image).unwrap();
         assert_eq!(value["data"], "AAH+/w==");
-        assert_eq!(serde_json::from_value::<Image>(value).unwrap(), image);
+        assert_eq!(serde_json::from_value::<Attachment>(value).unwrap(), image);
     }
 
     #[test]

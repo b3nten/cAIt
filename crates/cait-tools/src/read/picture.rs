@@ -1,10 +1,6 @@
-use crate::{Workspace, args::decode, schema};
-use async_trait::async_trait;
-use cait_core::{Image, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
+use cait_core::{Attachment, ToolError, ToolOutput};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat as Format, ImageReader};
-use serde::Deserialize;
-use serde_json::{Value, json};
 use std::io::Cursor;
 
 /// Anthropic rejects images over 5MB base64; 3MB raw is ~4MB encoded, which
@@ -19,70 +15,14 @@ const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 /// gigabytes of RGBA.
 const MAX_PIXELS: u64 = 50_000_000;
 
-#[derive(Clone, Debug)]
-pub struct ViewImage {
-    workspace: Workspace,
-}
-
-impl ViewImage {
-    pub fn new(workspace: Workspace) -> Self {
-        Self { workspace }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Args {
-    #[serde(alias = "file_path")]
-    path: String,
-}
-
-#[async_trait]
-impl Tool for ViewImage {
-    fn spec(&self) -> ToolSpec {
-        let description = "View an image file (png, jpeg, gif, webp) so you can actually see it; it is \
-            returned as vision input alongside the tool result. Use instead of `read` for \
-            images.\n\nOversized images are downscaled automatically (animated gif/webp keep \
-            only the first frame).";
-        ToolSpec {
-            name: "view_image".into(),
-            description: description.into(),
-            schema: schema(
-                json!({
-                    "path": {
-                        "type": "string",
-                        "description": self.workspace.path_description(),
-                    },
-                }),
-                &["path"],
-            ),
-        }
-    }
-
-    async fn execute(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: Args = decode(args)?;
-        let workspace = self.workspace.clone();
-        let cancel = ctx.cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            let bytes = workspace.read_bytes_limited(&args.path, MAX_INPUT_BYTES)?;
-            if cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            load(&args.path, bytes, &cancel)
-        })
-        .await
-        .map_err(|err| ToolError::failed(err.to_string()))?
-    }
-}
-
-fn load(
+pub(super) fn load(
     path: &str,
     bytes: Vec<u8>,
     cancel: &cait_core::CancelToken,
 ) -> Result<ToolOutput, ToolError> {
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(ToolError::failed("image exceeds 50 MiB"));
+    }
     let (format, width, height) = probe(path, &bytes)?;
     // Decode fully even on the pass-through path: a corrupt file shipped
     // undecoded poisons message history and fails every later request.
@@ -96,10 +36,11 @@ fn load(
         let size = bytes.len();
         let mut output = ToolOutput::text(caption(path, size, width, height, ""));
         output.annotation = Some(format!("{width}x{height}"));
-        output.image = Some(Image {
-            media_type: media_type(format).expect("probed format").into(),
-            data: bytes,
-        });
+        output.attachments.push(Attachment::new(
+            path,
+            media_type(format).expect("validated image format"),
+            bytes,
+        ));
         return Ok(output);
     }
 
@@ -144,10 +85,11 @@ fn load(
     let (width, height) = (pixels.width(), pixels.height());
     let mut output = ToolOutput::text(caption(path, encoded.len(), width, height, &note));
     output.annotation = Some(format!("{width}x{height}"));
-    output.image = Some(Image {
-        media_type: media_type(out_format).expect("encoded format").into(),
-        data: encoded,
-    });
+    output.attachments.push(Attachment::new(
+        path,
+        media_type(out_format).expect("validated image format"),
+        encoded,
+    ));
     Ok(output)
 }
 
@@ -215,13 +157,14 @@ fn caption(path: &str, bytes: usize, width: u32, height: u32, note: &str) -> Str
 mod tests {
     use std::fs;
 
+    use crate::Read;
     use cait_core::Tool;
     use serde_json::json;
 
     use super::*;
     use crate::args::testing::Fixture;
 
-    fn save(fx: &Fixture<ViewImage>, name: &str, width: u32, height: u32, format: Format) {
+    fn save(fx: &Fixture<Read>, name: &str, width: u32, height: u32, format: Format) {
         DynamicImage::new_rgb8(width, height)
             .save_with_format(fx.path(name), format)
             .unwrap();
@@ -238,37 +181,37 @@ mod tests {
 
     #[tokio::test]
     async fn an_image_is_returned_with_a_caption_and_its_bytes() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         save(&fx, "tiny.png", 4, 2, Format::Png);
         let output = fx.output(json!({"path": "tiny.png"})).await.unwrap();
         assert!(output.text.contains("tiny.png"), "{}", output.text);
         assert!(output.text.contains("4x2"), "{}", output.text);
         assert!(output.text.starts_with("[image: "), "{}", output.text);
         assert_eq!(output.annotation.as_deref(), Some("4x2"));
-        let image = output.image.unwrap();
+        let image = &output.attachments[0];
         assert_eq!(image.media_type, "image/png");
         assert_eq!(image.data, fs::read(fx.path("tiny.png")).unwrap());
     }
 
     #[tokio::test]
     async fn the_file_path_alias_is_accepted() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         save(&fx, "tiny.png", 1, 1, Format::Png);
         let output = fx.output(json!({"file_path": "tiny.png"})).await.unwrap();
         assert_eq!(output.annotation.as_deref(), Some("1x1"));
     }
 
     #[tokio::test]
-    async fn what_is_not_an_image_is_rejected() {
-        let fx = Fixture::new(ViewImage::new);
-        fx.write("notes.txt", "plain text");
+    async fn corrupt_images_are_rejected() {
+        let fx = Fixture::new(Read::new);
+        fs::write(fx.path("notes.txt"), b"\x89PNG\r\n\x1a\ncorrupt").unwrap();
         let error = fx.run(json!({"path": "notes.txt"})).await.unwrap_err();
-        assert!(error.to_string().contains("not an image"), "{error}");
+        assert!(error.to_string().contains("image"), "{error}");
     }
 
     #[tokio::test]
     async fn missing_and_directory_paths_are_explained() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         fx.write("dir/file", "x");
         let missing = fx.run(json!({"path": "missing.png"})).await.unwrap_err();
         assert_eq!(missing.kind(), Some(cait_core::FailureKind::NotFound));
@@ -278,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_png_is_downscaled_with_an_honest_caption() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         save(&fx, "wide.png", 2000, 100, Format::Png);
         let output = fx.output(json!({"path": "wide.png"})).await.unwrap();
         assert!(
@@ -286,7 +229,7 @@ mod tests {
             "{}",
             output.text
         );
-        let image = output.image.unwrap();
+        let image = &output.attachments[0];
         assert_eq!(image.media_type, "image/png");
         let (format, width, height) = probe_data(&image.data);
         assert_eq!(format, Format::Png);
@@ -301,10 +244,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_gif_becomes_a_png_first_frame() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         save(&fx, "banner.gif", 2000, 8, Format::Gif);
         let output = fx.output(json!({"path": "banner.gif"})).await.unwrap();
-        let image = output.image.unwrap();
+        let image = &output.attachments[0];
         assert_eq!(image.media_type, "image/png");
         assert!(
             output.text.contains("downscaled from 2000x8"),
@@ -317,10 +260,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_small_gif_passes_through_unchanged() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         save(&fx, "tiny.gif", 4, 2, Format::Gif);
         let output = fx.output(json!({"path": "tiny.gif"})).await.unwrap();
-        let image = output.image.unwrap();
+        let image = &output.attachments[0];
         assert_eq!(image.media_type, "image/gif");
         assert!(
             !output.text.contains("first frame only"),
@@ -332,7 +275,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_view_that_is_cancelled_stops() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         save(&fx, "tiny.png", 1, 1, Format::Png);
         fx.ctx.cancel.cancel();
         assert_eq!(
@@ -343,9 +286,9 @@ mod tests {
 
     #[test]
     fn the_spec_has_only_a_path_and_no_sandbox_switch() {
-        let fx = Fixture::new(ViewImage::new);
+        let fx = Fixture::new(Read::new);
         let spec = fx.tool.spec();
-        assert_eq!(spec.name, "view_image");
+        assert_eq!(spec.name, "read");
         assert_eq!(spec.schema["additionalProperties"], false);
         assert!(spec.schema["properties"].get("path").is_some());
         assert!(spec.schema["properties"].get("sandbox").is_none());

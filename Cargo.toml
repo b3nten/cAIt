@@ -4,6 +4,7 @@ members = [
     "crates/cait-auth",
     "crates/cait-chat",
     "crates/cait-core",
+    "crates/cait-providers",
     "crates/cait-agent",
     "crates/cait-tools",
     "crates/cait-sandbox",
@@ -36,7 +37,7 @@ libc = "0.2"
 futures-core = "0.3.34"
 futures-util = "0.3.34"
 async-trait = "0.1"
-genai = "0.7.6"
+cait-providers = { path = "crates/cait-providers" }
 tempfile = "3"
 
 [package]
@@ -50,6 +51,7 @@ cait-chat.workspace = true
 cait-client.workspace = true
 rpassword = "7.5"
 cait-core.workspace = true
+cait-providers.workspace = true
 cait-server.workspace = true
 clap.workspace = true
 futures-util.workspace = true

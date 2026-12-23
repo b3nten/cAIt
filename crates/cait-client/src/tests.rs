@@ -78,7 +78,7 @@ async fn an_impostor_on_a_reused_port_never_receives_the_request() {
     assert!(matches!(
         client
             .add_provider(ProviderRegistration {
-                id: "provider".into(),
+                id: ProviderId::OpenAi,
                 api_key: Some("sensitive".into()),
             })
             .await,
@@ -115,7 +115,7 @@ async fn a_verified_connection_cannot_redirect_a_provider_registration() {
         io.write_all(redirect.as_bytes()).await.unwrap();
     });
     let registration = ProviderRegistration {
-        id: "test".into(),
+        id: ProviderId::Mistral,
         api_key: Some("sensitive".into()),
     };
     tokio::select! {

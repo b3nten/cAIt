@@ -4,8 +4,7 @@
 //! messages, the tools and a few sampling knobs, and gets back the assistant
 //! message the provider produced. Anything a provider offers that this does not
 //! model travels in [`CompletionRequest::extra`], so a new provider knob costs
-//! a `with_extra` call rather than a change here, and the one place that knows
-//! what `genai` looks like is [`genai`].
+//! a `with_extra` call rather than a change here.
 //!
 //! The shape of a completion is one operation with two ways to watch it:
 //!
@@ -25,9 +24,6 @@ use crate::{Delta, Message, Part, Role, ToolSpec};
 use async_trait::async_trait;
 use futures_core::Stream;
 use futures_util::StreamExt;
-
-#[cfg(feature = "genai")]
-pub mod genai;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod scripted;
@@ -69,6 +65,31 @@ pub trait ModelSource: Send + Sync {
     fn resolve(&self, name: &str) -> Result<Arc<dyn Model>>;
 }
 
+/// Accepted file inputs. Tool execution and history projection both consult this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InputCapabilities {
+    pub image: bool,
+    pub pdf: bool,
+}
+
+impl InputCapabilities {
+    pub const ALL: Self = Self {
+        image: true,
+        pdf: true,
+    };
+    pub const TEXT: Self = Self {
+        image: false,
+        pdf: false,
+    };
+    pub fn supports(self, file: &crate::Attachment) -> bool {
+        match file.media_type.as_str() {
+            "application/pdf" => self.pdf,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" => self.image,
+            _ => false,
+        }
+    }
+}
+
 /// What this model is, as far as a caller needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -80,6 +101,13 @@ pub struct ModelSpec {
     pub context_window: Option<u32>,
     /// Whether tool calls can be asked for at all.
     pub tools: bool,
+    pub input: InputCapabilities,
+    /// None means the catalog made no claim, not that the feature is disabled.
+    pub reasoning: Option<bool>,
+    pub reasoning_efforts: Vec<String>,
+    pub structured_output: Option<bool>,
+    pub temperature: Option<bool>,
+    pub max_output_tokens: Option<u32>,
 }
 
 impl ModelSpec {
@@ -89,6 +117,12 @@ impl ModelSpec {
             provider: provider.into(),
             context_window: None,
             tools: true,
+            input: InputCapabilities::ALL,
+            reasoning: None,
+            reasoning_efforts: vec![],
+            structured_output: None,
+            temperature: None,
+            max_output_tokens: None,
         }
     }
 }
@@ -343,12 +377,34 @@ impl CompletionRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderErrorKind {
+    Authentication,
+    PermissionDenied,
+    RateLimited,
+    InsufficientCredits,
+    ContextExceeded,
+    InvalidRequest,
+    ModelUnavailable,
+    ServerError,
+    Timeout,
+    Disconnected,
+    InvalidResponse,
+}
+
 /// What went wrong, in terms a caller can act on.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelError {
     /// The provider refused, timed out or answered with something unreadable.
     #[error("{provider}: {message}")]
-    Provider { provider: String, message: String },
+    Provider {
+        provider: String,
+        message: String,
+        kind: ProviderErrorKind,
+        status: Option<u16>,
+        retry_after: Option<std::time::Duration>,
+        request_id: Option<String>,
+    },
     /// The name does not fit the adapter, or the adapter does not know it.
     #[error("cannot use model {model:?}: {message}")]
     BadModel { model: String, message: String },
@@ -362,6 +418,10 @@ impl ModelError {
         Self::Provider {
             provider: provider.into(),
             message: message.into(),
+            kind: ProviderErrorKind::InvalidResponse,
+            status: None,
+            retry_after: None,
+            request_id: None,
         }
     }
 }

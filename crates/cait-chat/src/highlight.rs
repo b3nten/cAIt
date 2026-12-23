@@ -1,6 +1,6 @@
 use ratatui::{style::Color, text::Span};
 
-use crate::view::{DIM, GOLD, GREEN, INK};
+use crate::view::{ACCENT, DIM, INK, MINT, SECONDARY};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Language {
@@ -169,13 +169,13 @@ impl Language {
                     let length = body
                         .find(&delimiter)
                         .map_or(source.len(), |end| end + 2 * hashes + 3);
-                    return (length, GREEN);
+                    return (length, MINT);
                 }
             }
             if first == '\'' && source[1..].starts_with(identifier) {
                 let end = 1 + word_len(&source[1..]);
                 if !source[end..].starts_with('\'') {
-                    return (end, Color::Cyan);
+                    return (end, SECONDARY);
                 }
             }
         }
@@ -186,13 +186,13 @@ impl Language {
             let raw = (self == Self::Go && first == '`') || (self == Self::Shell && first == '\'');
             let end = quoted_len(source, delimiter, raw);
             let key = self == Self::Json && source[end..].trim_start().starts_with(':');
-            return (end, if key { Color::Cyan } else { GREEN });
+            return (end, if key { SECONDARY } else { MINT });
         }
         if first.is_ascii_digit() {
             let end = source
                 .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.')
                 .unwrap_or(source.len());
-            return (end, Color::Magenta);
+            return (end, ACCENT);
         }
         if identifier(first) || first == '$' {
             let end = first.len_utf8() + word_len(&source[first.len_utf8()..]);
@@ -201,12 +201,12 @@ impl Language {
                 word,
                 "true" | "false" | "null" | "nil" | "None" | "True" | "False" | "undefined"
             ) {
-                Color::Magenta
+                ACCENT
             } else if self.keyword(word) {
-                GOLD
+                ACCENT
             } else if first == '$' || first.is_uppercase() || source[end..].starts_with(['(', '!'])
             {
-                Color::Cyan
+                SECONDARY
             } else {
                 INK
             };
@@ -256,14 +256,14 @@ mod tests {
     #[test]
     fn recognizes_language_presets_and_preserves_source() {
         for (label, source, expected, color) in [
-            ("rs", "fn main() {}", "fn", GOLD),
-            ("JS", "const name = `hi`;", "`hi`", GREEN),
-            ("tsx", "interface Props {}", "interface", GOLD),
+            ("rs", "fn main() {}", "fn", ACCENT),
+            ("JS", "const name = `hi`;", "`hi`", MINT),
+            ("tsx", "interface Props {}", "interface", ACCENT),
             ("py", "def f(): # ok", "# ok", DIM),
-            ("bash", "echo \"#hi\" $HOME", "$HOME", Color::Cyan),
-            ("json", "{\"x\": 42}", "\"x\"", Color::Cyan),
-            ("go", "func main() {}", "func", GOLD),
-            ("unknown", "π = 3.14", "3.14", Color::Magenta),
+            ("bash", "echo \"#hi\" $HOME", "$HOME", SECONDARY),
+            ("json", "{\"x\": 42}", "\"x\"", SECONDARY),
+            ("go", "func main() {}", "func", ACCENT),
+            ("unknown", "π = 3.14", "3.14", ACCENT),
             ("text", "if true", "if true", INK),
         ] {
             let tokens: Vec<_> = spans(label, source).collect();
@@ -286,14 +286,14 @@ mod tests {
     #[test]
     fn keeps_multiline_and_partial_tokens_intact() {
         for (label, token, color) in [
-            ("rust", "'static", Color::Cyan),
-            ("rust", "'界'", GREEN),
-            ("rust", "r##\"a\"#b\"##", GREEN),
+            ("rust", "'static", SECONDARY),
+            ("rust", "'界'", MINT),
+            ("rust", "r##\"a\"#b\"##", MINT),
             ("rust", "/* a\n b */", DIM),
-            ("js", "\"a\\\"//b\"", GREEN),
-            ("python", "'''a\nb'''", GREEN),
-            ("go", "`a\\`", GREEN),
-            ("json", "\"unfinished\\", GREEN),
+            ("js", "\"a\\\"//b\"", MINT),
+            ("python", "'''a\nb'''", MINT),
+            ("go", "`a\\`", MINT),
+            ("json", "\"unfinished\\", MINT),
         ] {
             assert_eq!(
                 spans(label, token).collect::<Vec<_>>(),

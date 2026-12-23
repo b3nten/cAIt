@@ -1,0 +1,28 @@
+cait-chat angelcore palettes
+
+1 · Cloud & Halo
+Accent           #F0CB84  halo gold
+Secondary        #9EC4E8  powder blue
+Strings/success  #A9D3B8  soft sage
+Literals         #C6B3E8  lavender
+Error            #E08B9A  dusty rose
+Muted            #8C94A6  dove gray
+Text             #F4F0E6  warm cloud
+
+2 · Periwinkle & Blush
+Accent           #B0B6F2  periwinkle
+Secondary        #8CC9E8  sky
+Strings/success  #AED9C9  seafoam
+Literals         #F3C68E  halo gold
+Error            #EE8FA8  blush rose
+Muted            #8790A8  slate dove
+Text             #F1EEF8  pearl
+
+3 · Morning Sky
+Accent           #93C6EA  morning sky
+Secondary        #8ED4D0  pale aqua
+Strings/success  #B5DDBA  mint leaf
+Literals         #EFB3C6  petal pink
+Error            #E57F93  rose
+Muted            #8A94A3  dove
+Text             #F2F5F8  cloud white

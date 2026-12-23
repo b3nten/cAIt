@@ -1,6 +1,6 @@
 use cait_agent::{Agent, EventKind, IdleReason};
 use cait_client::{Client, SessionOptions};
-use cait_core::model::genai::{GenaiModel, Provider};
+use cait_providers::{ProviderId, ProviderModel};
 use cait_server::{Config, Server};
 use std::sync::Arc;
 
@@ -11,8 +11,10 @@ async fn a_thread_answers_a_question_against_a_real_provider() {
         eprintln!("skipped: DEEPSEEK_API_KEY is not set");
         return;
     }
-    let provider = Provider::deepseek().with_key_from_env("DEEPSEEK_API_KEY");
-    let model = GenaiModel::new(provider, "deepseek-chat").expect("the model should build");
+    let provider = ProviderId::DeepSeek
+        .config()
+        .with_key_from_env("DEEPSEEK_API_KEY");
+    let model = ProviderModel::new(provider, "deepseek-chat").expect("the model should build");
 
     let mut handle = Agent::new(Arc::new(model)).spawn();
 

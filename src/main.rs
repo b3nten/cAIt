@@ -4,8 +4,8 @@ use std::io::{IsTerminal, Write};
 use std::process::{Child, Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use cait_core::model::genai::{GenaiModel, Provider};
 use cait_core::{CompletionRequest, Delta, Model, Reasoning};
+use cait_providers::{ProviderId, ProviderModel};
 use clap::{Args, Parser, Subcommand};
 use futures_util::StreamExt;
 
@@ -33,6 +33,9 @@ enum Command {
 
 #[derive(Args)]
 struct ChatArgs {
+    /// Open a new session, optionally prefilling the composer without sending.
+    #[arg(short = 'n', long = "new", value_name = "PROMPT", num_args = 0..=1, default_missing_value = "")]
+    new_session: Option<String>,
     #[arg(short, long)]
     provider: Option<String>,
     #[arg(short, long)]
@@ -46,10 +49,9 @@ struct AskArgs {
     /// What to ask. Words are joined into one prompt.
     #[arg(required = true, num_args = 1..)]
     prompt: Vec<String>,
-    /// Provider to reach: deepseek, openai, open-router, anthropic, or any
-    /// adapter the provider library knows by name.
+    /// Provider: deepseek, openai, codex (server only), mistral, openrouter, fireworks-ai.
     #[arg(short, long, default_value = "deepseek")]
-    provider: String,
+    provider: ProviderId,
     /// Model name, when the provider's default is not the one wanted.
     #[arg(short, long)]
     model: Option<String>,
@@ -131,12 +133,24 @@ async fn chat(
     let registry = client.providers().await?;
     let provider = args
         .provider
-        .or_else(|| registry.first().map(|entry| entry.id.clone()))
+        .or_else(|| {
+            registry
+                .iter()
+                .find(|entry| !entry.models.is_empty())
+                .map(|entry| entry.id.clone())
+        })
         .unwrap_or_else(|| "deepseek".into());
+    if args.model.is_none()
+        && registry
+            .iter()
+            .any(|p| p.id == provider && p.models.is_empty())
+    {
+        return Err(format!("no eligible agent models for {provider}; refresh with `cait provider add {provider} --catalog-only` or specify --model").into());
+    }
     let model = select_model(&provider, args.model, &registry);
     let mut options = cait_client::SessionOptions::new(provider, model);
     options.reasoning = args.reasoning;
-    cait_chat::run(client, options).await
+    cait_chat::run(client, options, args.new_session).await
 }
 
 fn select_model(
@@ -171,25 +185,16 @@ fn ask(args: AskArgs) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Vec::new()
         };
-        let provider = if args.provider == "open-router" {
-            "openrouter".to_owned()
-        } else {
-            args.provider
-        };
+        let provider = args.provider.id().to_string();
         let name = select_model(&provider, args.model, &registry);
         Box::new(client.model(provider, name))
     } else {
-        let model_name = select_model(&args.provider, args.model, &[]);
-        let provider = match args.provider.as_str() {
-            "deepseek" => Provider::deepseek(),
-            "openai" => Provider::openai(),
-            "open-router" | "openrouter" => Provider::open_router(),
-            "anthropic" => Provider::anthropic(),
-            other => {
-                Provider::named(other).ok_or_else(|| format!("no provider named {other:?}"))?
-            }
-        };
-        Box::new(GenaiModel::new(provider, model_name)?)
+        if args.provider == ProviderId::Codex {
+            return Err("Codex needs --server and provider add codex".into());
+        }
+        let model_name = select_model(args.provider.id(), args.model, &[]);
+        let provider = args.provider.config();
+        Box::new(ProviderModel::new(provider, model_name)?)
     };
     let prompt = args.prompt.join(" ");
     // `ask` has no tools, no workspace and no history, so its system prompt is
@@ -235,13 +240,12 @@ fn ask(args: AskArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 /// The model a provider is worth reaching for when the caller does not say.
 fn default_model(provider: &str) -> &'static str {
-    match provider {
-        "openai" => "gpt-4o-mini",
-        "codex" => "gpt-5.3-codex",
-        "anthropic" => "claude-sonnet-4-5",
-        "open-router" | "openrouter" => "deepseek/deepseek-chat",
-        _ => "deepseek-chat",
-    }
+    provider
+        .parse::<ProviderId>()
+        .unwrap_or(ProviderId::DeepSeek)
+        .implementation()
+        .defaults()
+        .model
 }
 
 fn server_run() -> Result<(), Box<dyn std::error::Error>> {
@@ -355,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn chat_new_session_accepts_an_optional_prompt() {
+        for (args, expected) in [
+            (vec!["chat"], None),
+            (vec!["chat", "-n", "-m", "example"], Some("")),
+            (vec!["chat", "-n", "review this"], Some("review this")),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("cait").chain(args)).unwrap();
+            let Command::Chat(chat) = cli.command else {
+                panic!();
+            };
+            assert_eq!(chat.new_session.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn chat_accepts_direct_model_and_reasoning() {
         let cli = Cli::try_parse_from([
             "cait", "chat", "-p", "openai", "-m", "example", "-r", "high",
@@ -372,6 +391,7 @@ mod tests {
         let registry = [cait_client::ProviderInfo {
             id: "deepseek".into(),
             models: vec!["deepseek-flash".into()],
+            details: Default::default(),
         }];
         assert_eq!(select_model("deepseek", None, &registry), "deepseek-flash");
         assert_eq!(

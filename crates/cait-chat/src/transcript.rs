@@ -5,8 +5,11 @@ use cait_client::{
     ServerItem, StatusId, StatusRecord, StatusReport,
 };
 use cait_core::{Message, Part, Role, ToolResult, ToolStatus, Usage};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    style::{Color, Stylize},
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Stylize},
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -14,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     markdown,
-    view::{DIM, GOLD, GREEN, INK, RED},
+    view::{ACCENT, DIM, INK, MINT, ROSE},
 };
 
 pub fn clean(text: &str) -> String {
@@ -52,11 +55,19 @@ pub fn clip(text: &str, width: usize) -> String {
 
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![];
+    wrap_plain(text, width, |row, _| lines.push(row.to_owned()));
+    lines
+}
+
+fn wrap_plain(text: &str, width: usize, mut emit: impl FnMut(&str, bool)) {
     for raw in text.split('\n') {
         let text = clean(&raw.replace('\t', "    "));
-        wrap_line(&text, width, |row| lines.push(row.to_owned()));
+        let mut continuation = false;
+        wrap_line(&text, width, |row| {
+            emit(row, continuation);
+            continuation = true;
+        });
     }
-    lines
 }
 
 pub fn wrap_line(text: &str, width: usize, mut emit: impl FnMut(&str)) {
@@ -112,7 +123,7 @@ impl ReasoningRow {
             return;
         }
         let (symbol, color) = if self.done {
-            ("✓", GREEN)
+            ("✓", MINT)
         } else {
             ("…", DIM)
         };
@@ -174,7 +185,7 @@ impl ToolRow {
         if let Some(result) = &self.result {
             let text = result.text().trim_matches(['\r', '\n']);
             if !text.is_empty() {
-                tool_detail(lines, text, width, if color == RED { RED } else { INK });
+                tool_detail(lines, text, width, if color == ROSE { ROSE } else { INK });
             }
         }
     }
@@ -183,12 +194,12 @@ impl ToolRow {
         if let Some(result) = self.result.as_deref() {
             match result.status {
                 ToolStatus::Ok if result.output.exit_code.is_none_or(|code| code == 0) => {
-                    ("✓", GREEN)
+                    ("✓", MINT)
                 }
-                _ => ("✗", RED),
+                _ => ("✗", ROSE),
             }
         } else if self.reviewing {
-            ("?", GOLD)
+            ("?", ACCENT)
         } else {
             ("…", DIM)
         }
@@ -228,7 +239,7 @@ fn status_header(
     let mut spans = vec![
         symbol.to_owned().fg(color),
         " ".fg(DIM),
-        name.fg(GOLD).bold(),
+        name.fg(ACCENT).bold(),
     ];
     if let Some(preview) = preview {
         spans.push(" • ".fg(DIM));
@@ -249,8 +260,8 @@ impl CompactionRow {
     fn render(&self, lines: &mut Vec<Line<'static>>, width: usize) {
         let (symbol, color) = match &self.outcome {
             None => ("…", DIM),
-            Some(CompactionOutcome::Completed { .. }) => ("✓", GREEN),
-            Some(CompactionOutcome::Failed { .. } | CompactionOutcome::Cancelled) => ("✗", RED),
+            Some(CompactionOutcome::Completed { .. }) => ("✓", MINT),
+            Some(CompactionOutcome::Failed { .. } | CompactionOutcome::Cancelled) => ("✗", ROSE),
         };
         let preview = match &self.outcome {
             Some(CompactionOutcome::Completed {
@@ -290,8 +301,8 @@ impl CompactionRow {
             tool_detail(lines, instructions, width, DIM);
         }
         match &self.outcome {
-            Some(CompactionOutcome::Failed { error }) => tool_detail(lines, error, width, RED),
-            Some(CompactionOutcome::Cancelled) => tool_detail(lines, "cancelled", width, RED),
+            Some(CompactionOutcome::Failed { error }) => tool_detail(lines, error, width, ROSE),
+            Some(CompactionOutcome::Cancelled) => tool_detail(lines, "cancelled", width, ROSE),
             _ => {}
         }
     }
@@ -317,7 +328,7 @@ impl StatusRow {
             StatusState::Report(report) => render_status(lines, report, width),
             StatusState::Failed(error) => {
                 let error = one_line(error);
-                lines.push(status_header("✗", RED, "status", error.as_deref(), width));
+                lines.push(status_header("✗", ROSE, "status", error.as_deref(), width));
             }
         }
     }
@@ -342,6 +353,8 @@ fn argument_preview(name: &str, arguments: &serde_json::Value) -> Option<String>
             .and_then(one_line)
     };
     match name {
+        "web_fetch" => field(&["url"]),
+        "web_search" => field(&["query"]),
         "read" | "write" | "edit" | "view_image" => field(&["path", "file_path"]),
         "bash" => field(&["command"]),
         _ => field(&[
@@ -391,6 +404,64 @@ pub enum Context {
     Compacted(Option<u32>),
 }
 
+// Snapshot just the message under the pointer, not the whole transcript.
+struct DragRow {
+    x: usize,
+    text: String,
+    join: Option<usize>,
+}
+
+impl DragRow {
+    fn cells(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.text.graphemes(true).scan(self.x, |x, glyph| {
+            let start = *x;
+            *x += glyph.width();
+            Some((start, glyph))
+        })
+    }
+}
+
+// Absolute transcript row, then display column. Both endpoint cells are included.
+type Cell = (usize, usize);
+
+struct Drag {
+    start: usize,
+    rows: Vec<DragRow>,
+    anchor: Cell,
+    head: Cell,
+}
+
+impl Drag {
+    fn selected(&self, y: usize, x: usize, glyph: &str) -> bool {
+        (y, x + glyph.width().saturating_sub(1)) >= self.anchor.min(self.head)
+            && (y, x) <= self.anchor.max(self.head)
+    }
+
+    fn copy(&self) -> String {
+        let mut text = String::new();
+        let first = self.anchor.min(self.head).0.max(self.start);
+        let last = self.anchor.max(self.head).0;
+        for (i, row) in self.rows.iter().enumerate() {
+            let y = self.start + i;
+            if !(first..=last).contains(&y) {
+                continue;
+            }
+            if y != first {
+                match row.join {
+                    Some(n) => text.extend(std::iter::repeat_n(' ', n)),
+                    None => text.push('\n'),
+                }
+            }
+            for (x, glyph) in row.cells() {
+                if self.selected(y, x, glyph) {
+                    text.push_str(glyph);
+                }
+            }
+        }
+        text
+    }
+}
+
 #[derive(Default)]
 pub struct Transcript {
     history: Vec<Entry>,
@@ -402,6 +473,10 @@ pub struct Transcript {
     width: usize,
     reasoning_height: usize,
     offsets: Vec<usize>,
+    pub area: Rect,
+    visible_top: usize,
+    stream_start: Option<usize>,
+    drag: Option<Drag>,
     reveal: Option<usize>,
     pub context: Context,
     messages: usize,
@@ -433,6 +508,9 @@ impl Transcript {
 
     fn invalidate(&mut self, index: usize) {
         if let Some(&start) = self.offsets.get(index) {
+            if self.drag.as_ref().is_some_and(|drag| drag.start >= start) {
+                self.drag = None;
+            }
             self.lines.truncate(start);
             self.offsets.truncate(index);
         }
@@ -464,7 +542,7 @@ impl Transcript {
     }
 
     pub fn visible_toggles(&self, height: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let top = self.top.unwrap_or(self.max_top);
+        let top = self.visible_top;
         let first = self
             .offsets
             .partition_point(|&start| start <= top)
@@ -547,11 +625,7 @@ impl Transcript {
         {
             // Some streams supply a summary only in deltas, not the final message.
             let mut row = live.take().unwrap_or_default();
-            let used_reasoning = message
-                .usage
-                .and_then(|usage| usage.reasoning_tokens)
-                .is_some_and(|n| n > 0);
-            if !row.text.trim().is_empty() || used_reasoning {
+            if !row.text.trim().is_empty() {
                 row.done = true;
                 self.history.push(Entry::Reasoning(row));
             }
@@ -590,14 +664,19 @@ impl Transcript {
                     }
                 }
                 Part::Signature { .. } => (),
-                Part::Image(image) => {
+                Part::Attachment(_) if message.role == Role::Tool => (),
+                Part::Attachment(file) => {
                     if !in_message && let Some(label) = speaker {
                         self.history.push(Entry::Speaker(label));
                         in_message = true;
                     }
                     self.history.push(Entry::Text(
                         Role::System,
-                        format!("Image · {}", image.media_type),
+                        format!(
+                            "{} · {}",
+                            file.name.as_deref().unwrap_or("Attachment"),
+                            file.media_type
+                        ),
                     ));
                 }
                 Part::ToolCall(call) => {
@@ -789,6 +868,115 @@ impl Transcript {
         }
     }
 
+    fn start_drag(&self, anchor: Cell) -> Option<Drag> {
+        let (y, x) = anchor;
+        let (start, role, body) = if y >= self.lines.len() {
+            (
+                self.stream_start?,
+                Role::Assistant,
+                self.streaming.trim_matches(['\r', '\n']),
+            )
+        } else {
+            let index = self
+                .offsets
+                .partition_point(|&offset| offset <= y)
+                .checked_sub(1)?;
+            let Entry::Text(role, body) = &self.history[index] else {
+                return None;
+            };
+            (self.offsets[index], *role, body.as_str())
+        };
+        let mut rows = Vec::new();
+        match role {
+            Role::User => {
+                wrap_plain(body, self.width, |part, continuation| {
+                    rows.push(DragRow {
+                        x: 0,
+                        text: part.to_owned(),
+                        join: continuation.then_some(0),
+                    });
+                });
+            }
+            Role::Assistant => {
+                for (mut line, info) in markdown::selection_rows(body, self.width) {
+                    let x = line.spans.drain(..info.skip).map(|span| span.width()).sum();
+                    rows.push(DragRow {
+                        x,
+                        text: line.to_string(),
+                        join: info.join,
+                    });
+                }
+            }
+            _ => return None,
+        }
+        let row = rows.get(y.checked_sub(start)?)?;
+        if x < row.x || x >= row.x + row.text.width() {
+            return None;
+        }
+        Some(Drag {
+            start,
+            rows,
+            anchor,
+            head: anchor,
+        })
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent) -> Option<String> {
+        use MouseEventKind::{Down, Drag, Up};
+        let point = (event.column, event.row).into();
+        let cell = (
+            self.visible_top + usize::from(event.row.saturating_sub(self.area.y)),
+            usize::from(event.column.saturating_sub(self.area.x)),
+        );
+        match event.kind {
+            Down(MouseButton::Left) => {
+                self.drag = if self.area.contains(point) {
+                    self.start_drag(cell)
+                } else {
+                    None
+                };
+            }
+            Drag(MouseButton::Left) | Up(MouseButton::Left) => {
+                let drag = self.drag.as_mut()?;
+                drag.head = if event.row < self.area.y {
+                    (0, 0)
+                } else if event.row >= self.area.bottom() {
+                    (usize::MAX, 0)
+                } else {
+                    cell
+                };
+                if event.kind == Up(MouseButton::Left) {
+                    let drag = self.drag.take()?;
+                    if drag.head != drag.anchor {
+                        return Some(drag.copy()).filter(|text| !text.is_empty());
+                    }
+                }
+            }
+            _ => (),
+        }
+        None
+    }
+
+    pub fn highlight_selection(&self, buffer: &mut Buffer) {
+        let Some(drag) = &self.drag else { return };
+        if drag.head == drag.anchor {
+            return;
+        }
+        for screen_y in self.area.y..self.area.bottom() {
+            let y = self.visible_top + usize::from(screen_y - self.area.y);
+            let Some(row) = y.checked_sub(drag.start).and_then(|i| drag.rows.get(i)) else {
+                continue;
+            };
+            for (x, glyph) in row.cells() {
+                if drag.selected(y, x, glyph) && x < usize::from(self.area.width) {
+                    buffer[(self.area.x + x as u16, screen_y)]
+                        .modifier
+                        .insert(Modifier::REVERSED);
+                }
+            }
+        }
+    }
+
     pub fn scroll(&mut self, amount: isize) {
         let next = self
             .top
@@ -800,6 +988,7 @@ impl Transcript {
     pub fn visible(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         let reasoning_height = height.saturating_sub(1).clamp(1, 10);
         if self.width != width || self.reasoning_height != reasoning_height {
+            self.drag = None;
             self.width = width;
             self.reasoning_height = reasoning_height;
             self.invalidate(0);
@@ -824,8 +1013,10 @@ impl Transcript {
         }
         let committed = self.lines.len();
         let streaming = self.streaming.trim_matches(['\r', '\n']);
+        self.stream_start = None;
         if !streaming.is_empty() {
             speaker(&mut self.lines, "Cait");
+            self.stream_start = Some(self.lines.len());
             markdown::render(&mut self.lines, streaming, width);
             self.lines.push(Line::default());
         }
@@ -836,10 +1027,17 @@ impl Transcript {
             self.top = Some(previous.max(end.saturating_sub(height)).min(header));
         }
         self.max_top = self.lines.len().saturating_sub(height);
-        let top = self.top.unwrap_or(self.max_top).min(self.max_top);
+        // Don't let a streaming reply pull the text out from under the pointer.
+        let follow = if self.drag.is_some() {
+            self.visible_top
+        } else {
+            self.max_top
+        };
+        let top = self.top.unwrap_or(follow).min(self.max_top);
         if top == self.max_top {
             self.top = None;
         }
+        self.visible_top = top;
         let visible = self.lines[top..].iter().take(height).cloned().collect();
         self.lines.truncate(committed);
         visible
@@ -850,7 +1048,7 @@ fn speaker(lines: &mut Vec<Line<'static>>, label: &'static str) {
     if lines.last().is_none_or(|line| !line.spans.is_empty()) {
         lines.push(Line::default());
     }
-    lines.push(Line::from(label).fg(GOLD).bold());
+    lines.push(Line::from(label).fg(ACCENT).bold());
 }
 
 fn prefixed(lines: &mut Vec<Line<'static>>, text: &str, width: usize, prefix: &'static str) {
@@ -863,7 +1061,7 @@ fn prefixed(lines: &mut Vec<Line<'static>>, text: &str, width: usize, prefix: &'
         } else {
             " ".repeat(prefix.width())
         };
-        lines.push(Line::from(vec![mark.fg(GOLD), Span::raw(line)]));
+        lines.push(Line::from(vec![mark.fg(ACCENT), Span::raw(line)]));
     }
 }
 
@@ -874,7 +1072,7 @@ fn render_status(lines: &mut Vec<Line<'static>>, report: &StatusReport, width: u
     if lines.last().is_none_or(|line| !line.spans.is_empty()) {
         lines.push(Line::default());
     }
-    lines.push(Line::from("Status · Main").fg(GOLD).bold());
+    lines.push(Line::from("Status · Main").fg(ACCENT).bold());
     if !report.summary.is_empty() {
         plain(lines, &report.summary, width, INK);
     }
@@ -884,7 +1082,7 @@ fn render_status(lines: &mut Vec<Line<'static>>, report: &StatusReport, width: u
         ("Blockers", &report.blockers),
         ("Next steps", &report.next_steps),
     ] {
-        lines.push(Line::from(label).fg(GOLD));
+        lines.push(Line::from(label).fg(ACCENT));
         if items.is_empty() {
             lines.push(Line::from("• None").fg(DIM));
         }
@@ -907,6 +1105,92 @@ fn plain(lines: &mut Vec<Line<'static>>, text: &str, width: usize, color: Color)
 mod tests {
     use super::*;
 
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn drag_highlights_then_copies_only_one_message() {
+        use MouseEventKind::{Down, Drag, Up};
+        let left = MouseButton::Left;
+        let mut chat = Transcript::default();
+        chat.commit(Message::user("a界bcdef\nsecond"));
+        chat.commit(Message::assistant("ignored"));
+        chat.area = Rect::new(2, 3, 6, 20);
+        chat.visible(6, 20);
+        // Neither the speaker label nor a plain click should copy.
+        chat.mouse(mouse(Down(left), 2, 4));
+        assert!(chat.mouse(mouse(Up(left), 4, 5)).is_none());
+        chat.mouse(mouse(Down(left), 4, 5));
+        assert!(chat.mouse(mouse(Up(left), 4, 5)).is_none());
+        // Start in the second cell of a wide glyph and drag into the next message.
+        chat.mouse(mouse(Down(left), 4, 5));
+        chat.mouse(mouse(Drag(left), 3, 10));
+        let mut buffer = Buffer::empty(chat.area);
+        chat.highlight_selection(&mut buffer);
+        assert!(!buffer[(2, 5)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(3, 5)].modifier.contains(Modifier::REVERSED));
+        assert!(!buffer[(2, 10)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(
+            chat.mouse(mouse(Up(left), 3, 10)).as_deref(),
+            Some("界bcdef\nsecond")
+        );
+        assert!(chat.drag.is_none());
+    }
+
+    #[test]
+    fn reverse_drag_copies_rendered_markdown_and_code_without_wrapping() {
+        use MouseEventKind::{Down, Drag, Up};
+        let left = MouseButton::Left;
+        let text = "**hello** world\n\n```\n  some_long_code\n\n  end\n```";
+        for streaming in [true, false] {
+            let mut chat = Transcript::default();
+            if streaming {
+                chat.streaming = text.into();
+            } else {
+                chat.commit(Message::assistant(text));
+            }
+            chat.area = Rect::new(0, 0, 7, 30);
+            let lines = chat.visible(7, 30);
+            let y = lines
+                .iter()
+                .position(|line| line.to_string().ends_with("end"))
+                .unwrap() as u16;
+            chat.mouse(mouse(Down(left), 6, y));
+            chat.mouse(mouse(Drag(left), 0, 0));
+            assert_eq!(
+                chat.mouse(mouse(Up(left), 0, 0)).as_deref(),
+                Some("hello world\n\n  some_long_code\n\n  end")
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_holds_the_scrolled_view_until_release() {
+        use MouseEventKind::{Down, Drag, Up};
+        let left = MouseButton::Left;
+        let mut chat = Transcript::default();
+        chat.area = Rect::new(0, 0, 20, 3);
+        chat.streaming = "one\ntwo\nthree".into();
+        let before = chat.visible(20, 3);
+        assert_eq!(before[0].to_string(), "two");
+        chat.mouse(mouse(Down(left), 1, 0));
+        chat.mouse(mouse(Drag(left), 2, 1));
+        chat.streaming.push_str("\nfour");
+        let during = chat.visible(20, 3);
+        assert_eq!(during[0], before[0]);
+        assert_eq!(
+            chat.mouse(mouse(Up(left), 2, 1)).as_deref(),
+            Some("wo\nthr")
+        );
+        assert_eq!(chat.visible(20, 3)[0].to_string(), "three");
+    }
+
     #[test]
     fn streaming_and_committed_markdown_match_after_reflow() {
         let mut transcript = Transcript::default();
@@ -920,7 +1204,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["", "You", "**literal**", "", "Cait", "Example"]
         );
-        assert_eq!(draft[7].spans[1], Span::styled("let", GOLD));
+        assert_eq!(draft[7].spans[1], Span::styled("let", ACCENT));
         assert_eq!(draft.last(), Some(&Line::default()));
         transcript.streaming.push_str("\n```");
         let narrow = transcript.visible(12, 20);
@@ -961,7 +1245,7 @@ mod tests {
         assert_eq!(transcript.context, Context::Reported(usage));
         for width in [80, 32] {
             let lines = transcript.visible(width, 40);
-            assert_eq!(lines[4].style.fg, Some(GOLD));
+            assert_eq!(lines[4].style.fg, Some(ACCENT));
             assert_eq!(
                 lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 [
@@ -1083,8 +1367,8 @@ mod tests {
             assert_eq!(lines.len(), 2);
             assert_eq!(lines[0].to_string(), "… read • a");
             assert_eq!(lines[1].to_string(), "✓ read • b");
-            assert_eq!(lines[1].spans[0].style.fg, Some(GREEN));
-            assert_eq!(lines[1].spans[2].style.fg, Some(GOLD));
+            assert_eq!(lines[1].spans[0].style.fg, Some(MINT));
+            assert_eq!(lines[1].spans[2].style.fg, Some(ACCENT));
             assert_eq!(lines[1].spans[4].style.fg, Some(DIM));
         }
         transcript.toggle(1);
@@ -1359,7 +1643,7 @@ mod tests {
             ["✓ computing ▸", "", "Cait", "final", ""]
         );
         let header = &transcript.visible(40, 10)[0];
-        assert_eq!(header.spans[0].style.fg, Some(GREEN));
+        assert_eq!(header.spans[0].style.fg, Some(MINT));
         assert_eq!(header.spans[1].style.fg, Some(DIM));
     }
 }

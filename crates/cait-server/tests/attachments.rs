@@ -17,6 +17,7 @@ async fn an_unanswered_approval_survives_disconnect_and_is_settled_for_all_clien
     let target = outside.path().canonicalize().unwrap().join("a");
     Config {
         coding_workspace: Some(project.path().into()),
+        title_model: cait_server::config::TitleModel::Disabled,
         ..Config::default()
     }
     .save(&dir.path().join(Config::FILE_NAME))

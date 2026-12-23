@@ -1,7 +1,7 @@
 //! Configuration, process lifecycle, authenticated local transport and sessions.
 mod approval;
 mod bash;
-pub mod codex;
+pub use cait_auth::codex;
 mod context;
 mod host;
 mod instructions;

@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, IsTerminal};
 
-use cait_client::{Client, ProviderRegistration};
+use cait_client::{Client, ProviderId, ProviderRegistration};
 use clap::{Args, Subcommand};
 
 #[derive(Subcommand)]
@@ -10,12 +10,21 @@ pub enum Action {
     #[command(about = "List registered providers and their model counts")]
     List,
     #[command(about = "List the available model IDs")]
-    Models { provider: Option<String> },
+    Models {
+        provider: Option<String>,
+        /// Include completion-only, deprecated and unknown models.
+        #[arg(long)]
+        all: bool,
+        /// Include effective capabilities and limits.
+        #[arg(long)]
+        details: bool,
+    },
 }
 
 #[derive(Args)]
 pub struct Add {
-    provider: String,
+    #[arg(help = format!("Supported providers: {}", ProviderId::ALL.map(ProviderId::id).join(", ")), value_parser = parse_id)]
+    provider: ProviderId,
     #[arg(
         long,
         help = "Read one key from piped standard input",
@@ -26,21 +35,22 @@ pub struct Add {
     catalog_only: bool,
 }
 
+fn parse_id(value: &str) -> Result<ProviderId, String> {
+    value.trim().to_ascii_lowercase().parse().map_err(|_| {
+        format!(
+            "choose one of: {}",
+            ProviderId::ALL.map(ProviderId::id).join(", ")
+        )
+    })
+}
+
 impl Add {
     async fn registration(self) -> Result<ProviderRegistration, Box<dyn std::error::Error>> {
-        let id = self.provider.trim().to_ascii_lowercase();
-        if id.is_empty()
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
-            return Err("invalid provider ID".into());
-        }
         let mut registration = ProviderRegistration {
-            id: id.clone(),
+            id: self.provider,
             api_key: None,
         };
-        if id == "codex" {
+        if self.provider == ProviderId::Codex {
             if self.key_stdin {
                 return Err("codex uses browser sign-in; omit --key-stdin".into());
             }
@@ -73,7 +83,7 @@ impl Action {
             Self::Add(add) => {
                 let provider = client.add_provider(add.registration().await?).await?;
                 println!(
-                    "{}: {} models registered",
+                    "{}: {} agent models registered",
                     provider.id,
                     provider.models.len()
                 );
@@ -84,18 +94,35 @@ impl Action {
                     println!("No providers yet. Use cait provider add <provider>.");
                 }
                 for provider in providers {
-                    println!("{}\t{} models", provider.id, provider.models.len());
+                    println!("{}\t{} agent models", provider.id, provider.models.len());
                 }
             }
-            Self::Models { provider } => {
+            Self::Models {
+                provider,
+                all,
+                details,
+            } => {
                 let mut found = false;
                 for entry in client.providers().await? {
                     if provider.as_ref().is_some_and(|id| id != &entry.id) {
                         continue;
                     }
                     found = true;
-                    for model in entry.models {
-                        println!("{}\t{model}", entry.id);
+                    let models = if all && !entry.details.is_empty() {
+                        entry.details.keys().cloned().collect()
+                    } else {
+                        entry.models
+                    };
+                    for model in models {
+                        if details && let Some(info) = entry.details.get(&model) {
+                            let max = info
+                                .max_output
+                                .map(|n| format!(" · max output {n}"))
+                                .unwrap_or_default();
+                            println!("{}\t{model}\t{}{max}", entry.id, info.hint());
+                        } else {
+                            println!("{}\t{model}", entry.id);
+                        }
                     }
                 }
                 if !found {
@@ -111,6 +138,19 @@ impl Action {
 mod tests {
     use crate::Cli;
     use clap::Parser;
+
+    #[test]
+    fn only_native_providers_can_be_added() {
+        for id in super::ProviderId::ALL {
+            assert!(Cli::try_parse_from(["cait", "provider", "add", id.id()]).is_ok());
+        }
+        for id in ["unknown-provider", "../foo", "anthropic"] {
+            assert!(Cli::try_parse_from(["cait", "provider", "add", id]).is_err());
+            assert!(
+                Cli::try_parse_from(["cait", "provider", "add", id, "--catalog-only"]).is_err()
+            );
+        }
+    }
 
     #[test]
     fn provider_secrets_are_never_command_line_values() {

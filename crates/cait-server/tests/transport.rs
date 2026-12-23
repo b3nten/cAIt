@@ -389,7 +389,15 @@ async fn manual_compaction_projects_status_and_resume_without_replacing_history(
 async fn attached_client_can_cancel_a_detached_turn() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(ScriptedModel::new(vec![
-        Script::hanging("partial"),
+        Script {
+            deltas: vec![
+                Delta::reasoning("think"),
+                Delta::text("par"),
+                Delta::text("tial"),
+            ],
+            message: None,
+            hangs: true,
+        },
         Script::says("after cancel"),
     ]));
     let (client, task) = start(dir.path(), model).await;
@@ -400,9 +408,13 @@ async fn attached_client_can_cancel_a_detached_turn() {
             .unwrap();
         let id = first.id();
         first.say("start").await.unwrap();
-        while !matches!(first.next().await.unwrap().kind, EventKind::Delta { .. }) {}
+        while !matches!(first.next().await.unwrap().kind, EventKind::Delta { delta } if delta == Delta::text("tial")) {}
         drop(first);
         let mut other = client.attach(id).await.unwrap();
+        assert_eq!(other.snapshot().messages().len(), 1);
+        for expected in [Delta::reasoning("think"), Delta::text("partial")] {
+            assert!(matches!(other.next().await.unwrap().kind, EventKind::Delta { delta } if delta == expected));
+        }
         other
             .send(Command::Cancel {
                 scope: cait_client::CancelScope::Turn,
@@ -620,9 +632,9 @@ async fn provider_validation_never_echoes_a_key() {
     assert!(client.providers().await.unwrap().is_empty());
     let error = client
         .add_provider(cait_client::ProviderRegistration {
-            id: String::new(),
+            id: cait_client::ProviderId::Codex,
             api_key: Some("do-not-display".into()),
-            })
+        })
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Server(_)));

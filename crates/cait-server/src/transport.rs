@@ -19,14 +19,12 @@ use axum::{
     },
     routing::{delete, get, patch, post, put},
 };
-use cait_core::{
-    Model, ModelError,
-    model::genai::{GenaiModel, Provider},
-};
+use cait_core::{Model, ModelError};
 use cait_protocol::{
     ClientCommand, ENDPOINT_FILE, Endpoint, EventKind, IdleReason, MAX_FRAME, ProviderRegistration,
     ServerEvent, ThreadId, http::*,
 };
+use cait_providers::{ProviderId, ProviderModel};
 use futures_util::StreamExt;
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -34,7 +32,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use std::{
-    io,
+    io::{self, Write},
     net::Ipv4Addr,
     path::Path as FilePath,
     sync::{Arc, Mutex},
@@ -48,22 +46,26 @@ use tokio::{
 };
 
 pub(crate) fn resolve(provider: &str, name: &str) -> cait_core::Result<Arc<dyn Model>> {
-    let provider = match provider {
-        "deepseek" => Provider::deepseek(),
-        "openai" => Provider::openai(),
-        "anthropic" => Provider::anthropic(),
-        "openrouter" => Provider::open_router(),
-        other => Provider::named(other).ok_or_else(|| ModelError::BadModel {
+    let kind = provider
+        .parse::<ProviderId>()
+        .map_err(|message| ModelError::BadModel {
             model: name.into(),
-            message: format!("unknown provider {other:?}"),
-        })?,
-    };
-    Ok(Arc::new(GenaiModel::new(provider, name)?))
+            message,
+        })?;
+    if kind == ProviderId::Codex {
+        return Err(ModelError::BadModel {
+            model: name.into(),
+            message: "sign in with provider add codex first".into(),
+        });
+    }
+    Ok(Arc::new(ProviderModel::new(kind.config(), name)?))
 }
 
-pub(crate) fn save(path: &FilePath, value: &impl serde::Serialize) -> io::Result<()> {
+fn save(path: &FilePath, value: &Endpoint) -> io::Result<()> {
+    let text = ron::ser::to_string_pretty(value, ron::ser::PrettyConfig::default())
+        .map_err(io::Error::other)?;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer(&mut file, value)?;
+    file.write_all(text.as_bytes())?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
@@ -245,7 +247,11 @@ async fn create_session(
     Path(id): Path<u64>,
     Json(body): Json<CreateSession>,
 ) -> Response {
-    json(move || s.store.create_session(id, &body.title)).await
+    json(move || {
+        s.store
+            .create_session_with_web(id, &body.title, Some(s.server.registry.web_backend()?))
+    })
+    .await
 }
 
 async fn delete_session(State(s): State<App>, Path(id): Path<u64>) -> Response {
@@ -353,7 +359,7 @@ async fn add_provider(
 async fn validate_model(State(s): State<App>, Json(body): Json<ValidateModel>) -> Response {
     json(move || {
         s.server
-            .resolve_model(&body.provider, &body.model)
+            .resolve_agent(&body.provider, &body.model)
             .map(drop)
             .map_err(|error| match error {
                 ModelError::BadModel { .. } => io::Error::new(io::ErrorKind::InvalidInput, error),
@@ -471,6 +477,7 @@ async fn interact(socket: &mut WebSocket, sessions: App) -> io::Result<()> {
         commands,
         mut events,
         pending,
+        preview,
     } = match result {
         Ok(attachment) => attachment,
         Err(error) => {
@@ -501,6 +508,9 @@ async fn interact(socket: &mut WebSocket, sessions: App) -> io::Result<()> {
         send(socket, &item).await?;
     }
     send(socket, &Snapshot::End).await?;
+    for event in preview {
+        send(socket, &event).await?;
+    }
     for approval in pending {
         send(socket, &ServerEvent::Approval(approval)).await?;
     }

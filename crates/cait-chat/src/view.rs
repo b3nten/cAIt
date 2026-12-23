@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::{num::NonZeroU16, time::Duration};
 
 use ratatui::{
     Frame,
+    buffer::{CellDiffOption, CellWidth},
     layout::Rect,
     style::{Color, Style, Stylize},
     text::{Line, Span},
@@ -15,11 +16,14 @@ use crate::{
     transcript::{Context, clip, wrap},
 };
 
-pub const DIM: Color = Color::DarkGray;
+// Morning Sky palette. Body text stays the terminal default so it adapts to
+// light backgrounds; the rest are tuned for dark ones.
+pub const DIM: Color = Color::Rgb(138, 148, 163); // dove
 pub const INK: Color = Color::Reset;
-pub const GOLD: Color = Color::Rgb(229, 180, 89);
-pub const GREEN: Color = Color::Green;
-pub const RED: Color = Color::Red;
+pub const ACCENT: Color = Color::Rgb(147, 198, 234); // morning sky
+pub const SECONDARY: Color = Color::Rgb(142, 212, 208); // pale aqua
+pub const MINT: Color = Color::Rgb(181, 221, 186); // mint leaf
+pub const ROSE: Color = Color::Rgb(229, 127, 147); // rose
 
 /// Prompt shown in the composer while no turn is running, and the frames it is
 /// replaced with while one is.
@@ -36,6 +40,15 @@ fn row(area: Rect, offset: u16) -> Rect {
         area.width,
         u16::from(offset < area.height),
     )
+}
+
+// Let a modal cover the wrapped header if its body and actions would overlap.
+fn modal_area(screen: Rect, main: Rect) -> Rect {
+    if main.height < 5 {
+        Rect::new(screen.x, screen.y, screen.width, main.bottom() - screen.y)
+    } else {
+        main
+    }
 }
 
 fn dialog_bounds(bounds: Rect, width: u16, rows: u16) -> Rect {
@@ -70,16 +83,16 @@ fn context_label(context: Context, window: Option<u32>) -> String {
     // Tilde marks estimates from compaction rather than provider-reported usage.
     let (used, prefix) = match context {
         Context::Unknown => return String::new(),
-        Context::Compacted(None) => return " · context compacted".into(),
+        Context::Compacted(None) => return "context compacted".into(),
         Context::Compacted(Some(used)) => (u64::from(used), "~"),
         Context::Reported(u) => (u64::from(u.input_tokens) + u64::from(u.output_tokens), ""),
     };
     if let Some(limit) = window.filter(|&limit| limit > 0) {
         let percent = (100.0 * used as f64 / f64::from(limit)).min(100.0);
-        format!(" · {prefix}{percent:.0}% context")
+        format!("{prefix}{percent:.0}% context")
     } else {
         // Without a window percentage, fall back to the raw token total.
-        format!(" · {prefix}{used} tokens")
+        format!("{prefix}{used} tokens")
     }
 }
 
@@ -91,6 +104,7 @@ impl App {
         self.deletion_buttons.clear();
         self.review_area = Rect::default();
         self.toggle_rows.clear();
+        self.transcript.area = Rect::default();
         self.deletion_shown = false;
         self.hits.clear();
         self.rows.clear();
@@ -104,9 +118,8 @@ impl App {
             );
             return;
         }
-        self.header(frame, screen);
-        // The header draws two rows; the third keeps a blank gap below it.
-        let mut main = Rect::new(screen.x, screen.y + 3, screen.width, screen.height - 3);
+        let top = self.header(frame, screen) + 1; // Leave a blank row below the header.
+        let mut main = Rect::new(screen.x, screen.y + top, screen.width, screen.height - top);
         let slash = self.menus.last().is_some_and(|menu| menu.slash);
         let height = if self.on_list() {
             u16::from(slash)
@@ -133,7 +146,7 @@ impl App {
                     self.draw_transcript(frame, main);
                 }
             }
-            self.review(frame, main);
+            self.review(frame, modal_area(screen, main));
             return;
         }
         if slash {
@@ -143,8 +156,8 @@ impl App {
         // Keep one notification row between the transcript and the composer
         // so the two never touch, even when there is nothing to report.
         let (color, message) = match &self.notice {
-            Some(Notice::Error(message)) => (RED, message.as_str()),
-            Some(Notice::Note(message)) => (GOLD, message.as_str()),
+            Some(Notice::Error(message)) => (ROSE, message.as_str()),
+            Some(Notice::Note(message)) => (ACCENT, message.as_str()),
             None => (DIM, ""),
         };
         let lines = wrap(message, main.width as usize);
@@ -167,8 +180,16 @@ impl App {
                 self.draw_transcript(frame, main);
             }
         }
-        if let Some(target) = &self.deleting {
+        if let Some(registration) = &self.registration {
+            let (title, message, help) = registration.display();
+            let block = Block::bordered()
+                .title(title.fg(ACCENT))
+                .title_bottom(help.fg(DIM));
+            let area = dialog(frame, screen, 64, 1, block);
+            frame.render_widget(Paragraph::new(format!(" {message}")).fg(INK), area);
+        } else if let Some(target) = &self.deleting {
             self.deletion_shown = true;
+            let main = modal_area(screen, main);
             let (question, label, risk) = match target {
                 Deletion::Session(session) => (
                     " Delete session? ",
@@ -185,12 +206,12 @@ impl App {
             let text_width = usize::from(width.saturating_sub(3)).max(1);
             let mut lines: Vec<(Color, String)> = wrap(risk, text_width)
                 .into_iter()
-                .map(|line| (RED, line))
+                .map(|line| (ROSE, line))
                 .collect();
             lines.extend(wrap(&label, text_width).into_iter().map(|line| (INK, line)));
             let max_body = usize::from(main.height.saturating_sub(3)).max(1);
             let body = lines.len().clamp(1, max_body);
-            let block = Block::bordered().title(question.fg(GOLD).bold());
+            let block = Block::bordered().title(question.fg(ACCENT).bold());
             let area = dialog(frame, main, width, body as u16 + 1, block);
             for (i, (color, text)) in lines.iter().take(body).enumerate() {
                 frame.render_widget(
@@ -205,7 +226,7 @@ impl App {
                 frame,
                 &mut actions,
                 "[Delete Y]",
-                Style::new().fg(RED).bold(),
+                Style::new().fg(ROSE).bold(),
             );
             self.deletion_buttons.push((delete, true));
             button(frame, &mut actions, "  ", Style::default());
@@ -213,7 +234,7 @@ impl App {
                 frame,
                 &mut actions,
                 "[Cancel N / Esc]",
-                Style::new().fg(GOLD).bold(),
+                Style::new().fg(ACCENT).bold(),
             );
             self.deletion_buttons.push((cancel, false));
         } else if self.prompt.is_some() || (!self.menus.is_empty() && !slash) {
@@ -221,10 +242,10 @@ impl App {
             bounds.height = main.bottom() - screen.y;
             if let Some((prompt, input)) = &mut self.prompt {
                 let block = Block::bordered()
-                    .title(format!(" {} ", prompt.label()).fg(GOLD))
+                    .title(format!(" {} ", prompt.label()).fg(ACCENT))
                     .title_bottom(" Enter accept · Esc back ".fg(DIM));
                 let mut area = dialog(frame, bounds, 72, 1, block);
-                button(frame, &mut area, "› ", Style::new().fg(GOLD).bold());
+                button(frame, &mut area, "› ", Style::new().fg(ACCENT).bold());
                 input.render(frame, area, true);
             } else {
                 self.draw_menu(frame, bounds);
@@ -281,7 +302,7 @@ impl App {
             let (color, id) = {
                 let item = &self.pending[index];
                 let color = if item.kind == cait_client::PendingKind::Interject {
-                    GOLD
+                    ACCENT
                 } else {
                     DIM
                 };
@@ -289,7 +310,7 @@ impl App {
             };
             frame.render_widget(Line::from(clip(&text, usable)).fg(color), line);
             let mut clear = Rect::new(clear_x, line.y, clear_width, 1);
-            let target = button(frame, &mut clear, "[×]", Style::new().fg(GOLD));
+            let target = button(frame, &mut clear, "[×]", Style::new().fg(ACCENT));
             self.pending_buttons.push((target, id));
         }
         if more > 0 {
@@ -302,6 +323,7 @@ impl App {
     }
 
     fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) -> u16 {
+        self.transcript.area = area;
         let lines = self
             .transcript
             .visible(area.width.into(), area.height.into());
@@ -312,77 +334,73 @@ impl App {
                 .map(|(offset, index)| (row(area, offset as u16), index)),
         );
         frame.render_widget(Paragraph::new(lines), area);
+        self.transcript.highlight_selection(frame.buffer_mut());
+        // Ratatui can emit an extra blank after a wide VS16 emoji when it
+        // replaces text (e.g. a table rule). Crossterm writes that blank after
+        // the glyph, shifting the rest of the row. Skip the covered cell just
+        // as for other wide glyphs, without changing the measured width.
+        let buffer = frame.buffer_mut();
+        for pos in area.positions() {
+            let cell = &mut buffer[pos];
+            if cell.symbol().contains('\u{fe0f}') && cell.cell_width() == 2 {
+                cell.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap()));
+            }
+        }
         height
     }
 
-    fn header(&mut self, frame: &mut Frame, screen: Rect) {
+    fn header(&mut self, frame: &mut Frame, screen: Rect) -> u16 {
+        let mut height = 1;
         let mut area = row(screen, 0);
-        let gold = Style::new().fg(GOLD);
+        let gold = Style::new().fg(ACCENT);
         button(frame, &mut area, "Cait", gold.bold());
-        let dim = Style::new().fg(DIM);
+        let mut field = |text: &str| {
+            const SEP: &str = " · ";
+            if SEP.width() + text.width() <= usize::from(area.width) {
+                button(frame, &mut area, SEP, gold);
+            } else if height < screen.height - 4 {
+                // Wrap whole fields, leaving room for the gap, chat, notice and prompt.
+                area = row(screen, height);
+                height += 1;
+            }
+            button(frame, &mut area, text, gold)
+        };
+
+        if let Some(session) = &self.session {
+            let title = self.current_thread().map_or(&session.title, |t| &t.title);
+            let title_area = field(title);
+            self.hits.push((title_area, Page::Sessions));
+            self.hits.push((field(&self.options.model), Page::Model));
+            let reasoning = self
+                .options
+                .reasoning
+                .map_or_else(|| "off".to_owned(), |level| level.to_string());
+            self.hits.push((field(&reasoning), Page::Reasoning));
+            let approval = if session.auto_approve {
+                "Auto-approve ON"
+            } else {
+                "Auto-approve OFF"
+            };
+            self.hits.push((field(approval), Page::AutoApprove));
+        }
         let cwd = self.workspace.directory.as_ref().map_or_else(
             || format!("{} (unbound)", self.workspace.name),
             |path| path.display().to_string(),
         );
-        let Some(session) = &self.session else {
-            button(frame, &mut area, " · ", dim);
-            self.hits
-                .push((button(frame, &mut area, &cwd, dim), Page::Workspaces));
-            if self.auto_approve() {
-                self.hits.push((
-                    button(
-                        frame,
-                        &mut row(screen, 1),
-                        "Next session: auto-approve ON",
-                        gold,
-                    ),
-                    Page::AutoApprove,
-                ));
+        self.hits.push((field(&cwd), Page::Workspaces));
+        if self.session.is_some() {
+            let usage = context_label(self.transcript.context, self.options.context_window);
+            if !usage.is_empty() {
+                field(&usage);
             }
-            return;
-        };
-        let thread = self.current_thread();
-        let title = thread.map_or(session.title.as_str(), |t| &t.title);
-        let approval = if session.auto_approve {
-            "Auto-approve ON"
-        } else {
-            "Auto-approve OFF"
-        };
-        let reasoning = self
-            .options
-            .reasoning
-            .map_or_else(|| "off".to_owned(), |level| level.to_string());
-        let reserved = approval.width() + reasoning.width() + 12;
-        let space = (area.width as usize).saturating_sub(reserved);
-        let model = clip(
-            &self.options.model,
-            space.saturating_sub(title.width().min(space / 2)),
-        );
-        let title = clip(title, space.saturating_sub(model.width()));
-        for (text, page) in [
-            (title.as_str(), Page::Sessions),
-            (model.as_str(), Page::Model),
-            (reasoning.as_str(), Page::Reasoning),
-            (approval, Page::AutoApprove),
-        ] {
-            button(frame, &mut area, " · ", gold);
-            self.hits.push((button(frame, &mut area, text, gold), page));
+            if self.thread.is_some() && self.live.is_none() {
+                self.hits.push((field("offline"), Page::Reconnect));
+            }
+        } else if self.auto_approve() {
+            self.hits
+                .push((field("Next session: auto-approve ON"), Page::AutoApprove));
         }
-        let mut area = row(screen, 1);
-        let usage = context_label(self.transcript.context, self.options.context_window);
-        let cwd = clip(
-            &cwd,
-            (area.width as usize).saturating_sub(usage.width()).max(10),
-        );
-        self.hits
-            .push((button(frame, &mut area, &cwd, dim), Page::Workspaces));
-        button(frame, &mut area, &usage, dim);
-        if self.thread.is_some() && self.live.is_none() {
-            self.hits.push((
-                button(frame, &mut area, " · offline", Style::new().fg(RED)),
-                Page::Reconnect,
-            ));
-        }
+        height
     }
 
     fn session_list(&mut self, frame: &mut Frame, area: Rect) {
@@ -390,61 +408,18 @@ impl App {
             frame.render_widget("No sessions yet · /new to start".fg(DIM), row(area, 0));
             return;
         }
-        // Count separator rows when centering so the selection stays visible
-        // even when every session belongs to a different workspace.
-        let gap = |index: usize| self.sessions[index - 1].0.id != self.sessions[index].0.id;
-        // Near the end, fill unused space with earlier sessions.
-        let mut below = 0;
-        let available = area.height.saturating_sub(1);
-        for index in self.selected + 1..self.sessions.len() {
-            below += 1 + u16::from(gap(index));
-            if below >= available / 2 {
-                break;
-            }
-        }
-        let max_above = (available / 2).max(available.saturating_sub(below));
-        let mut start = self.selected;
-        let mut above = 0;
-        while start > 0 {
-            let step = 1 + u16::from(gap(start));
-            if above + step > max_above {
-                break;
-            }
-            above += step;
-            start -= 1;
-        }
-        let mut offset = 0;
-        for (index, (workspace, session)) in self.sessions.iter().enumerate().skip(start) {
-            if index > start && gap(index) {
-                offset += 1;
-            }
-            if offset >= area.height {
-                break;
-            }
-            let mut rect = row(area, offset);
-            offset += 1;
+        let visible = area.height as usize;
+        let start = self
+            .selected
+            .saturating_sub(visible / 2)
+            .min(self.sessions.len().saturating_sub(visible));
+        for (index, session) in self.sessions.iter().enumerate().skip(start).take(visible) {
+            let mut rect = row(area, (index - start) as u16);
             self.session_rows.push((rect.y, index));
             let selected = index == self.selected;
-            let style = Style::new().fg(if selected { GOLD } else { INK });
+            let style = Style::new().fg(if selected { ACCENT } else { INK });
             button(frame, &mut rect, if selected { "› " } else { "  " }, style);
-            let active = if workspace.id == self.workspace.id {
-                "* "
-            } else {
-                ""
-            };
-            let available = rect.width as usize / 2;
-            let path = workspace
-                .directory
-                .as_ref()
-                .map(|path| path.display().to_string());
-            let workspace_label = path
-                .as_deref()
-                .filter(|path| path.width() + active.len() + 8 <= available)
-                .unwrap_or(&workspace.name);
-            let hint = clip(
-                &format!("{active}{workspace_label} · #{}", session.id),
-                available,
-            );
+            let hint = clip(&format!("#{}", session.id), rect.width as usize / 2);
             let title = clip(&session.title, rect.width as usize - hint.width() - 1);
             button(frame, &mut rect, &title, style);
             frame.render_widget(Line::from(hint).right_aligned().fg(DIM), rect);
@@ -452,7 +427,7 @@ impl App {
     }
 
     fn composer(&mut self, frame: &mut Frame, mut area: Rect) {
-        frame.render_widget(self.spinner().fg(GOLD).bold(), row(area, 0));
+        frame.render_widget(self.spinner().fg(ACCENT).bold(), row(area, 0));
         area.x += 2;
         area.width -= 2;
         if self.on_list() {
@@ -461,7 +436,9 @@ impl App {
             frame.set_cursor_position((area.x + command.width() as u16, area.y));
             frame.render_widget(command, area);
         } else {
-            let focused = self.prompt.is_none() && self.menus.last().is_none_or(|menu| menu.slash);
+            let focused = self.registration.is_none()
+                && self.prompt.is_none()
+                && self.menus.last().is_none_or(|menu| menu.slash);
             self.input.render(frame, area, focused);
         }
     }
@@ -469,14 +446,20 @@ impl App {
     fn draw_menu(&mut self, frame: &mut Frame, area: Rect) {
         let menu = self.menus.last().unwrap();
         let filtered = menu.filtered();
+        let models = menu.is_models();
+        let available = area.height.saturating_sub(4).max(2);
+        let item_height = if models && available >= 3 { 2 } else { 1 };
         self.menu_area = if menu.slash {
             let rows = filtered.len().clamp(1, 12) as u16 + 1;
             let height = rows.min(area.height.saturating_sub(1));
             Rect::new(area.x, area.bottom() - height, area.width, height)
         } else {
-            let available = area.height.saturating_sub(4).max(2);
-            let rows = (menu.choices.len().clamp(1, 12) as u16 + 1).min(available);
-            let width = area.width.min(if menu.is_threads() { 96 } else { 72 });
+            let capacity = ((available - 1) / item_height).min(12);
+            let items = menu.choices.len().clamp(1, capacity as usize) as u16;
+            let rows = items * item_height + 1;
+            let width = area
+                .width
+                .min(if menu.is_threads() || models { 96 } else { 72 });
             let title = clip(&menu.title, usize::from(width - 4));
             let help = if menu.is_threads() {
                 if width >= 66 {
@@ -490,7 +473,7 @@ impl App {
                 " ↑↓ · Enter select · Esc back "
             };
             let block = Block::bordered()
-                .title(format!(" {title} ").fg(GOLD).bold())
+                .title(format!(" {title} ").fg(ACCENT).bold())
                 .title_bottom(help.fg(DIM));
             dialog(frame, area, width, rows, block)
         };
@@ -515,28 +498,47 @@ impl App {
             frame,
             &mut header,
             &clip(title, width),
-            Style::new().fg(GOLD).bold(),
+            Style::new().fg(ACCENT).bold(),
         );
         frame.render_widget(Line::from(count).right_aligned().fg(DIM), header);
         if filtered.is_empty() {
             frame.render_widget("No matches".fg(DIM), row(area, 1));
         }
-        let visible = area.height.saturating_sub(1) as usize;
+        let visible = (area.height.saturating_sub(1) / item_height) as usize;
         let start = menu
             .selected
             .saturating_sub(visible / 2)
             .min(filtered.len().saturating_sub(visible));
         for (index, choice) in filtered.iter().enumerate().skip(start).take(visible) {
-            let mut rect = row(area, 1 + (index - start) as u16);
+            let mut rect = row(area, 1 + (index - start) as u16 * item_height);
             self.rows.push((rect.y, index));
             let selected = index == menu.selected;
             button(
                 frame,
                 &mut rect,
                 if selected { "› " } else { "  " },
-                Style::new().fg(GOLD),
+                Style::new().fg(ACCENT),
             );
             let width = rect.width as usize;
+            if models {
+                let name = choice
+                    .label
+                    .strip_prefix("accounts/fireworks/models/")
+                    .unwrap_or(&choice.label);
+                frame.render_widget(
+                    clip(name, width).fg(if selected { ACCENT } else { INK }),
+                    rect,
+                );
+                if item_height == 2 {
+                    rect.y += 1;
+                    self.rows.push((rect.y, index));
+                    frame.render_widget(
+                        clip(&choice.hint, width).fg(if selected { INK } else { DIM }),
+                        rect,
+                    );
+                }
+                continue;
+            }
             let label_space = choice.label.width().clamp(12, 14) + 1;
             let hint = clip(
                 &choice.hint,
@@ -547,7 +549,7 @@ impl App {
                 frame,
                 &mut rect,
                 &label,
-                Style::new().fg(if selected { GOLD } else { INK }),
+                Style::new().fg(if selected { ACCENT } else { INK }),
             );
             frame.render_widget(
                 Line::from(hint)
@@ -575,6 +577,12 @@ impl App {
             _ => "",
         };
         let (risk, field, label) = match request.call.name.as_str() {
+            "web_fetch" => (
+                "Sends this URL over the network and returns untrusted page content.",
+                "url",
+                "URL",
+            ),
+            "web_search" => ("Sends this search query to DeepSeek.", "query", "Query"),
             "host_info" => (
                 "Configured host probe runs outside the sandbox. It can reveal system information to the model.",
                 "command",
@@ -622,13 +630,20 @@ impl App {
             .filter(|s| !field.is_empty() && !s.trim().is_empty() && !s.contains('\0'));
         let mut lines: Vec<(Color, String)> = wrap(risk, text_width)
             .into_iter()
-            .map(|line| (RED, line))
+            .map(|line| (ROSE, line))
             .collect();
         if let Some(reason) = &request.reason {
             lines.extend(
-                wrap(&format!("Reviewer: {reason}"), text_width)
-                    .into_iter()
-                    .map(|line| (GOLD, line)),
+                wrap(
+                    &if matches!(request.call.name.as_str(), "web_fetch" | "web_search") {
+                        reason.clone()
+                    } else {
+                        format!("Reviewer: {reason}")
+                    },
+                    text_width,
+                )
+                .into_iter()
+                .map(|line| (ACCENT, line)),
             );
         }
         if let Some(target) = target {
@@ -677,7 +692,7 @@ impl App {
         if self.review_top == last && valid {
             self.reviewed = Some(id);
         }
-        let block = Block::bordered().title(format!(" Approve {name}? ").fg(GOLD).bold());
+        let block = Block::bordered().title(format!(" Approve {name}? ").fg(ACCENT).bold());
         self.review_area = dialog_bounds(area, width, inner_rows);
         let inner = dialog(frame, area, width, inner_rows, block);
         for (i, (color, text)) in lines.iter().skip(self.review_top).take(body).enumerate() {
@@ -690,7 +705,7 @@ impl App {
             let mut error_row = row(inner, body as u16);
             error_row.x = error_row.x.saturating_add(1);
             error_row.width = error_row.width.saturating_sub(1);
-            frame.render_widget(clip(error, text_width).fg(RED), error_row);
+            frame.render_widget(clip(error, text_width).fg(ROSE), error_row);
         }
         let actions_row = row(inner, inner_rows - 1);
         let mut actions = actions_row;
@@ -719,7 +734,7 @@ impl App {
                 frame,
                 &mut actions,
                 "[Approve Ctrl-Y]",
-                Style::new().fg(GREEN).bold(),
+                Style::new().fg(MINT).bold(),
             );
             self.review_buttons.push((approve, id, true));
         } else {
@@ -740,7 +755,7 @@ impl App {
             frame,
             &mut actions,
             "[Deny Ctrl-N]",
-            Style::new().fg(RED).bold(),
+            Style::new().fg(ROSE).bold(),
         );
         self.review_buttons.push((deny, id, false));
     }
@@ -807,43 +822,41 @@ mod tests {
         };
         assert_eq!(
             line(0).trim_end(),
-            "Cait · Notes · model · off · Auto-approve OFF"
+            "Cait · Notes · model · off · Auto-approve OFF · /project · 49 tokens"
         );
-        assert_eq!(line(1).trim_end(), "/project · 49 tokens");
+        assert_eq!(line(1).trim_end(), "");
         assert_eq!(line(2).trim_end(), "");
-        assert_eq!(line(3).trim_end(), "");
-        assert_eq!(line(4).trim_end(), "Cait");
-        assert_eq!(line(5), "x".repeat(140));
-        assert_eq!(line(6).trim_end(), "");
+        assert_eq!(line(3).trim_end(), "Cait");
+        assert_eq!(line(4), "x".repeat(140));
+        assert_eq!(line(5).trim_end(), "");
         assert_eq!(line(10).trim_end(), "");
         assert_eq!(line(11).trim_end(), "›");
-        assert_eq!(buffer[(0, 0)].fg, GOLD);
-        for page in [Page::Model, Page::Reasoning] {
-            let (rect, _) = app.hits.iter().find(|(_, p)| *p == page).unwrap();
-            assert_eq!(buffer[(rect.x, rect.y)].fg, GOLD);
+        for x in 0..line(0).trim_end().width() as u16 {
+            assert_eq!(buffer[(x, 0)].fg, ACCENT);
         }
-        assert_eq!(buffer[(0, 1)].fg, DIM);
-        assert_eq!(buffer[(0, 11)].fg, GOLD);
+        for page in [Page::Model, Page::Reasoning, Page::Workspaces] {
+            let (rect, _) = app.hits.iter().find(|(_, p)| *p == page).unwrap();
+            assert_eq!(buffer[(rect.x, rect.y)].fg, ACCENT);
+        }
+        assert_eq!(buffer[(0, 11)].fg, ACCENT);
         assert!(buffer.content().iter().all(|cell| cell.bg == Color::Reset));
 
         app.options.context_window = Some(100);
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let usage: String = (0..140)
-            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
             .collect();
-        assert_eq!(usage.trim_end(), "/project · 49% context");
+        assert!(usage.trim_end().ends_with("/project · 49% context"));
     }
 
     #[test]
     fn reasoning_sits_on_the_top_bar_after_the_model() {
         let mut app = chat("Notes");
         app.options.reasoning = Some(Reasoning::High);
-        let screen = rows(&mut app, 60, 12);
-        assert_eq!(
-            screen[0].trim_end(),
-            "Cait · Notes · model · high · Auto-approve OFF"
-        );
-        assert_eq!(screen[1].trim_end(), "/project");
+        let expected = "Cait · Notes · model · high · Auto-approve OFF · /project";
+        let screen = rows(&mut app, expected.width() as u16, 12);
+        assert_eq!(screen[0], expected);
+        assert!(screen[1].trim().is_empty());
         assert!(
             app.hits
                 .iter()
@@ -852,11 +865,35 @@ mod tests {
     }
 
     #[test]
+    fn narrow_header_wraps_whole_fields_and_moves_click_targets() {
+        let mut app = chat("Notes");
+        app.thread = Some(cait_client::ThreadId(1));
+        app.transcript.context = Context::Compacted(Some(49));
+        let screen = rows(&mut app, 32, 10);
+        assert_eq!(screen[0].trim_end(), "Cait · Notes · model · off");
+        assert_eq!(screen[1].trim_end(), "Auto-approve OFF · /project");
+        assert_eq!(screen[2].trim_end(), "~49 tokens · offline");
+        assert!(screen[3].trim().is_empty());
+        assert!(
+            app.hits
+                .contains(&(Rect::new(0, 1, 16, 1), Page::AutoApprove))
+        );
+        assert!(
+            app.hits
+                .contains(&(Rect::new(19, 1, 8, 1), Page::Workspaces))
+        );
+        assert!(
+            app.hits
+                .contains(&(Rect::new(13, 2, 7, 1), Page::Reconnect))
+        );
+    }
+
+    #[test]
     fn header_and_notice_leave_padding_rows() {
         let mut app = chat("Notes");
         let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
         app.transcript.commit(Message::assistant(text));
-        let screen = rows(&mut app, 60, 12);
+        let screen = rows(&mut app, 50, 12);
         assert_eq!(
             screen[0].trim_end(),
             "Cait · Notes · model · off · Auto-approve OFF"

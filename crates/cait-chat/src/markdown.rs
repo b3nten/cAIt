@@ -1,6 +1,6 @@
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use ratatui::{
-    style::{Color, Style, Stylize},
+    style::{Style, Stylize},
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
@@ -8,8 +8,10 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     highlight,
     transcript::{clean_char, wrap_line},
-    view::{DIM, GOLD, INK},
+    view::{ACCENT, DIM, INK, SECONDARY},
 };
+
+mod table;
 
 #[derive(Default)]
 struct Row {
@@ -38,11 +40,19 @@ impl Row {
         }
     }
 
+    fn append(&mut self, other: &Row) {
+        let offset = self.text.len();
+        self.text.push_str(&other.text);
+        self.runs
+            .extend(other.runs.iter().map(|(end, style)| (offset + end, *style)));
+    }
+
     fn flush(&mut self, lines: &mut Vec<Line<'static>>, width: usize, prefix: &mut Prefix) {
         if self.text.is_empty() {
             return;
         }
         let mut offset = 0;
+        let mut emitted = 0;
         let mut runs = self.runs.drain(..).peekable();
         wrap_line(&self.text, prefix.available(width), |row| {
             let limit = offset + row.len();
@@ -55,7 +65,9 @@ impl Row {
                     return;
                 }
             }
-            let mut line = prefix.line(width);
+            let join = (emitted > 0).then_some(offset - emitted);
+            let mut line = prefix.text_line(width, lines.len(), join);
+            emitted = limit;
             while offset < limit {
                 let &(end, style) = runs.peek().unwrap();
                 let next = end.min(limit);
@@ -89,23 +101,45 @@ impl Marker {
 }
 
 #[derive(Default)]
-struct Prefix(Vec<Marker>);
+struct Prefix {
+    markers: Vec<Marker>,
+    layout: Option<Vec<CopyRow>>,
+}
+
+/// Decorative spans to skip and spaces hidden at a soft wrap (None = hard break).
+#[derive(Default)]
+pub(crate) struct CopyRow {
+    pub skip: usize,
+    pub join: Option<usize>,
+}
 
 impl Prefix {
     fn in_code(&self) -> bool {
-        matches!(self.0.last(), Some(Marker::Code))
+        matches!(self.markers.last(), Some(Marker::Code))
     }
 
     fn available(&self, width: usize) -> usize {
         width
-            .saturating_sub(self.0.iter().map(Marker::width).sum())
+            .saturating_sub(self.markers.iter().map(Marker::width).sum())
             .max(1)
+    }
+
+    fn text_line(&mut self, width: usize, index: usize, join: Option<usize>) -> Line<'static> {
+        let line = self.line(width);
+        if let Some(layout) = &mut self.layout {
+            layout.resize_with(index, CopyRow::default);
+            layout.push(CopyRow {
+                skip: line.spans.len(),
+                join,
+            });
+        }
+        line
     }
 
     fn line(&mut self, width: usize) -> Line<'static> {
         let mut line = Line::default();
         let mut remaining = width.saturating_sub(1);
-        for marker in &mut self.0 {
+        for marker in &mut self.markers {
             let size = marker.width();
             if size > remaining {
                 break;
@@ -113,7 +147,7 @@ impl Prefix {
             remaining -= size;
             line.push_span(match marker {
                 Marker::Item(text) => {
-                    let bullet = std::mem::take(text).fg(GOLD);
+                    let bullet = std::mem::take(text).fg(ACCENT);
                     *marker = Marker::Indent(size);
                     bullet
                 }
@@ -135,13 +169,13 @@ fn render_code(
     let mut row = Row::default();
     row.push(label, Style::new().fg(DIM));
     row.flush(lines, width, prefix);
-    prefix.0.push(Marker::Code);
+    prefix.markers.push(Marker::Code);
     for token in highlight::spans(label, code) {
         for piece in token.content.split_inclusive('\n') {
             row.push(piece.trim_end_matches('\n'), token.style);
             if piece.ends_with('\n') {
                 if row.text.is_empty() {
-                    lines.push(prefix.line(width));
+                    lines.push(prefix.text_line(width, lines.len(), None));
                 } else {
                     row.flush(lines, width, prefix);
                 }
@@ -149,14 +183,32 @@ fn render_code(
         }
     }
     row.flush(lines, width, prefix);
-    prefix.0.pop();
+    prefix.markers.pop();
 }
 
 pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    render_inner(lines, source, width, &mut Prefix::default());
+}
+
+pub(crate) fn selection_rows(source: &str, width: usize) -> Vec<(Line<'static>, CopyRow)> {
+    let mut lines = Vec::new();
+    let mut prefix = Prefix {
+        layout: Some(Vec::new()),
+        ..Prefix::default()
+    };
+    render_inner(&mut lines, source, width, &mut prefix);
+    let mut layout = prefix.layout.unwrap();
+    layout.resize_with(lines.len(), CopyRow::default);
+    lines.into_iter().zip(layout).collect()
+}
+
+fn render_inner(lines: &mut Vec<Line<'static>>, source: &str, width: usize, prefix: &mut Prefix) {
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     let mut events = Parser::new_ext(source, options).into_offset_iter();
     let mut row = Row::default();
-    let mut prefix = Prefix::default();
+    let mut columns = Vec::new();
+    let mut cells = Vec::new();
     let mut lists = Vec::new();
     let mut links = Vec::new();
     let mut styles = Vec::new();
@@ -173,10 +225,11 @@ pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
                     | Tag::List(_)
                     | Tag::Item
                     | Tag::CodeBlock(_)
+                    | Tag::Table(_)
                     | Tag::HtmlBlock
             ) | Event::Rule
         ) {
-            row.flush(lines, width, &mut prefix);
+            row.flush(lines, width, prefix);
             if lines.len() > start
                 && !lines.last().unwrap().spans.is_empty()
                 && blank_before(&source[..range.start])
@@ -200,7 +253,12 @@ pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
                         _ => (),
                     }
                 }
-                render_code(lines, width, &mut prefix, label, &code);
+                render_code(lines, width, prefix, label, &code);
+            }
+            Event::Start(Tag::Table(alignments)) => columns = alignments,
+            Event::End(TagEnd::Table) => {
+                table::render(lines, width, prefix, &columns, &mut cells);
+                cells.clear();
             }
             Event::Start(Tag::List(number)) => lists.push(number),
             Event::End(TagEnd::List(_)) => {
@@ -215,17 +273,17 @@ pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
                     }
                     _ => "• ".to_owned(),
                 };
-                prefix.0.push(Marker::Item(marker));
+                prefix.markers.push(Marker::Item(marker));
             }
-            Event::Start(Tag::BlockQuote(_)) => prefix.0.push(Marker::Quote),
+            Event::Start(Tag::BlockQuote(_)) => prefix.markers.push(Marker::Quote),
             Event::End(TagEnd::Item | TagEnd::BlockQuote(_)) => {
-                row.flush(lines, width, &mut prefix);
-                prefix.0.pop();
+                row.flush(lines, width, prefix);
+                prefix.markers.pop();
             }
             Event::Start(tag) => {
                 styles.push(style);
                 style = match tag {
-                    Tag::Heading { .. } | Tag::Strong => style.bold(),
+                    Tag::Heading { .. } | Tag::Strong | Tag::TableHead => style.bold(),
                     Tag::Emphasis => style.italic(),
                     Tag::Strikethrough => style.crossed_out(),
                     Tag::Link {
@@ -239,7 +297,7 @@ pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
                         ..
                     } => {
                         links.push((dest_url, link_type));
-                        style.fg(Color::Cyan).underlined()
+                        style.fg(SECONDARY).underlined()
                     }
                     _ => style,
                 };
@@ -248,8 +306,9 @@ pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
                 style = styles.pop().unwrap();
                 match tag {
                     TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::HtmlBlock => {
-                        row.flush(lines, width, &mut prefix)
+                        row.flush(lines, width, prefix)
                     }
+                    TagEnd::TableCell => cells.push(std::mem::take(&mut row)),
                     TagEnd::Link | TagEnd::Image => {
                         let (url, kind) = links.pop().unwrap();
                         if !url.is_empty()
@@ -267,14 +326,14 @@ pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
                 for part in text.split_inclusive('\n') {
                     row.push(part.trim_end_matches('\n'), style);
                     if part.ends_with('\n') {
-                        row.flush(lines, width, &mut prefix);
+                        row.flush(lines, width, prefix);
                     }
                 }
             }
-            Event::Code(text) => row.push(&text, style.fg(GOLD)),
-            Event::SoftBreak | Event::HardBreak => row.flush(lines, width, &mut prefix),
+            Event::Code(text) => row.push(&text, style.fg(ACCENT)),
+            Event::SoftBreak | Event::HardBreak => row.flush(lines, width, prefix),
             Event::TaskListMarker(done) => {
-                row.push(if done { "[x] " } else { "[ ] " }, style.fg(GOLD))
+                row.push(if done { "[x] " } else { "[ ] " }, style.fg(ACCENT))
             }
             Event::Rule => {
                 let mut line = prefix.line(width);
@@ -284,7 +343,7 @@ pub fn render(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
             _ => (),
         }
     }
-    row.flush(lines, width, &mut prefix);
+    row.flush(lines, width, prefix);
 }
 
 fn blank_before(source: &str) -> bool {
@@ -331,7 +390,7 @@ mod tests {
         let spans = &lines[2].spans;
         assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
         assert!(spans[2].style.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(spans[4].style.fg, Some(GOLD));
+        assert_eq!(spans[4].style.fg, Some(ACCENT));
         assert!(spans[6].style.add_modifier.contains(Modifier::UNDERLINED));
     }
 
@@ -351,7 +410,7 @@ mod tests {
     fn highlights_before_wrapping_and_preserves_code_whitespace() {
         let lines = render_text("~~~rust info\nfn f()\n\n\t/* abc\nxyz */\n~~~", 10);
         assert_eq!(lines[0].to_string(), "rust");
-        assert_eq!(lines[1].spans[1], Span::styled("fn", GOLD));
+        assert_eq!(lines[1].spans[1], Span::styled("fn", ACCENT));
         assert_eq!(lines[2].to_string(), "│ ");
         assert!(lines[3].to_string().starts_with("│     /*"));
         assert_eq!(lines.last().unwrap().spans[1], Span::styled("xyz */", DIM));
@@ -380,6 +439,81 @@ mod tests {
         assert_eq!(
             rows("```text\nhello world\n```", 7),
             ["text", "│ hello", "│  ", "│ world"]
+        );
+    }
+
+    #[test]
+    fn tables_align_styled_cells_by_display_width() {
+        let source = "Before\n\nName | State | Qty\n:--- | :---: | ---:\n界 | `ok!` | **3**\nA\\|B | *x* | 12\n\nAfter";
+        assert_eq!(
+            rows(source, 80),
+            [
+                "Before",
+                "",
+                "┌──────┬───────┬─────┐",
+                "│ Name │ State │ Qty │",
+                "├──────┼───────┼─────┤",
+                "│ 界   │  ok!  │   3 │",
+                "├──────┼───────┼─────┤",
+                "│ A|B  │   x   │  12 │",
+                "└──────┴───────┴─────┘",
+                "",
+                "After",
+            ]
+        );
+        let lines = render_text(source, 80);
+        let span =
+            |i: usize, text: &str| lines[i].spans.iter().find(|s| s.content == text).unwrap();
+        assert!(span(3, "Name").style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span(5, "ok!").style.fg, Some(ACCENT));
+        assert!(span(5, "3").style.add_modifier.contains(Modifier::BOLD));
+        assert!(span(7, "x").style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn tables_wrap_long_columns_then_stack_within_the_prefix() {
+        let source = "> | ID | Note |\n> | --- | --- |\n> | 1 | hello **world** |\n> | 2 | `ok` |";
+        assert_eq!(
+            rows(source, 21),
+            [
+                "│ ┌────┬────────────┐",
+                "│ │ ID │ Note       │",
+                "│ ├────┼────────────┤",
+                "│ │ 1  │ hello      │",
+                "│ │    │ world      │",
+                "│ ├────┼────────────┤",
+                "│ │ 2  │ ok         │",
+                "│ └────┴────────────┘",
+            ]
+        );
+        assert_eq!(
+            rows(source, 20),
+            [
+                "│ ID: 1",
+                "│ Note: hello world",
+                "│ ",
+                "│ ID: 2",
+                "│ Note: ok"
+            ]
+        );
+        let lines = render_text(source, 20);
+        assert_eq!(lines[4].spans.last().unwrap().style.fg, Some(ACCENT));
+        for width in 1..30 {
+            assert!(
+                render_text(source, width)
+                    .iter()
+                    .all(|line| line.width() <= width)
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_tables_keep_empty_fields_and_unfinished_headers() {
+        let head = "| | Value |\n| --- | --- |";
+        assert_eq!(rows(head, 12), ["Column 1", "Value"]);
+        assert_eq!(
+            rows(&format!("{head}\n| a |"), 12),
+            ["Column 1: a", "Value:"]
         );
     }
 

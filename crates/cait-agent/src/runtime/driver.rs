@@ -784,10 +784,13 @@ impl Driver {
             .then(|| Arc::new(self.agent.history.clone()))
             .unwrap_or_default();
         let mut stop = None;
+        // Keep the combined base64 payload of a tool round below the 16 MiB frame limit.
+        let mut remaining = 8 * 1024 * 1024usize;
         let mut results = vec![];
         for call in assistant.tool_calls() {
             self.emit(EventKind::ToolRequested { call: call.clone() });
-            let ctx = ToolContext::new(self.agent.cancel.child()).with_history(history.clone());
+            let mut ctx = ToolContext::new(self.agent.cancel.child()).with_history(history.clone());
+            ctx.input = Some(self.agent.model.spec().input);
             let cancelled = || ToolResult::new(&call.id, &call.name, Err(ToolError::Cancelled));
             let mut result = if stop.is_some() {
                 cancelled()
@@ -807,6 +810,18 @@ impl Driver {
             // Even a custom executor cannot accidentally orphan a call.
             result.id.clone_from(&call.id);
             result.tool.clone_from(&call.name);
+            let size: usize = result.output.attachments.iter().map(|a| a.data.len()).sum();
+            if size > remaining {
+                result = ToolResult::new(
+                    &call.id,
+                    &call.name,
+                    Err(ToolError::failed(
+                        "attachment budget exceeded; read this file in a separate round",
+                    )),
+                );
+            } else {
+                remaining -= size;
+            }
             self.emit(EventKind::ToolFinished(result.clone()));
             results.push(result);
         }

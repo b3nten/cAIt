@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use cait_client::{
     Client, Command, EventKind, IdleReason, ServerEvent, Session, SessionOptions, TurnOutcome,
 };
-use cait_core::{Part, Reasoning, Script, ScriptedModel, ToolCall};
+use cait_core::{Reasoning, Script, ScriptedModel, ToolCall};
 use cait_server::{Config, Server};
 use serde_json::json;
 use tokio::{task::JoinHandle, time::timeout};
@@ -309,7 +309,7 @@ async fn workspace_access_is_direct_and_external_access_is_reviewed_unless_enabl
 
 #[cfg(unix)]
 #[tokio::test]
-async fn view_image_sends_pixels_and_asks_for_paths_outside_the_workspace() {
+async fn read_sends_pixels_and_asks_for_paths_outside_the_workspace() {
     const TINY_PNG: &[u8] = &[
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
         0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 80,
@@ -324,13 +324,8 @@ async fn view_image_sends_pixels_and_asks_for_paths_outside_the_workspace() {
     let outside = base.join("outside.png");
     std::fs::write(&inside, TINY_PNG).unwrap();
     std::fs::write(&outside, TINY_PNG).unwrap();
-    let call = |path: &Path| {
-        Script::calls(vec![ToolCall::new(
-            "image",
-            "view_image",
-            json!({"path": path}),
-        )])
-    };
+    let call =
+        |path: &Path| Script::calls(vec![ToolCall::new("image", "read", json!({"path": path}))]);
     let scripts = vec![
         call(&inside),
         Script::says("done"),
@@ -355,17 +350,18 @@ async fn view_image_sends_pixels_and_asks_for_paths_outside_the_workspace() {
     let watched = client.attach(thread.id()).await.unwrap();
     assert!(
         watched.snapshot().messages().iter().any(|message| {
-            message.parts.iter().any(|part| {
-                matches!(part, Part::Image(image) if image.data == TINY_PNG && image.media_type == "image/png")
-            })
+            message
+                .tool_results()
+                .flat_map(|r| &r.output.attachments)
+                .any(|image| image.data == TINY_PNG && image.media_type == "image/png")
         }),
         "the committed tool answer should carry the image pixels"
     );
     drop(watched);
     thread.say("outside denied").await.unwrap();
-    finish(&mut thread, Some(("view_image", false))).await;
+    finish(&mut thread, Some(("read", false))).await;
     thread.say("outside allowed").await.unwrap();
-    let caption = finish(&mut thread, Some(("view_image", true))).await;
+    let caption = finish(&mut thread, Some(("read", true))).await;
     assert!(
         caption.contains("outside.png") && caption.contains("1x1"),
         "{caption}"

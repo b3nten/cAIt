@@ -17,6 +17,7 @@ pub use wire::*;
 #[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     pub cancel: CancelToken,
+    pub input: Option<crate::InputCapabilities>,
     /// The conversation committed before this call, so an executor can make
     /// context-aware policy decisions without racing external state.
     pub history: Arc<Vec<Arc<Message>>>,
@@ -26,6 +27,7 @@ impl ToolContext {
     pub fn new(cancel: CancelToken) -> Self {
         Self {
             cancel,
+            input: None,
             history: Arc::default(),
         }
     }

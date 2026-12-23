@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+cait-providers.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 cait-auth.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-reqwest = { version = "0.13", features = ["form"] }
+reqwest = "0.13"
 rusqlite = { version = "0.37", features = ["bundled"] }
 cait-tools.workspace = true
 cait-core.workspace = true
@@ -24,9 +25,6 @@ cait-protocol.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
 getrandom = "0.4"
-base64 = "0.23"
-sha2 = "0.11"
-webbrowser = "1"
 
 [dev-dependencies]
 cait-core = { workspace = true, features = ["testing"] }

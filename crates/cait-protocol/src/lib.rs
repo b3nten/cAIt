@@ -6,11 +6,12 @@ pub use cait_agent::{
     PendingMessage, QueueId, SettingsChange, ThreadId, TurnId, TurnOutcome,
 };
 use cait_core::{Message, Reasoning, ToolCall};
+pub use cait_providers::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
 pub const VERSION: u32 = 9;
-pub const ENDPOINT_FILE: &str = "server.json";
+pub const ENDPOINT_FILE: &str = "storage/server.ron";
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -192,13 +193,77 @@ pub struct StatusReport {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderInfo {
     pub id: String,
+    /// Default picker: only models suitable for an agent.
     pub models: Vec<String>,
+    /// The full catalog remains accessible for completion-only and manual choices.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub details: std::collections::BTreeMap<String, ModelDetails>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelDetails {
+    pub context: Option<u32>,
+    pub max_output: Option<u32>,
+    pub text: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub tools: Option<bool>,
+    pub image: bool,
+    pub pdf: bool,
+    pub deprecated: bool,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub toggle: bool,
+    #[serde(default)]
+    pub budget: bool,
+}
+impl ModelDetails {
+    /// Preserve manual controls when the catalog does not indicate supported levels.
+    pub fn allows(&self, level: Reasoning) -> bool {
+        if self.reasoning == Some(false) {
+            return level == Reasoning::Off;
+        }
+        if self.efforts.is_empty() && !self.toggle && !self.budget {
+            return true;
+        }
+        let has = |name: &str| self.efforts.iter().any(|s| s == name);
+        match level {
+            Reasoning::Off => self.toggle || has("none"),
+            Reasoning::Low => has("low"),
+            Reasoning::Medium => has("medium"),
+            Reasoning::High => has("high") || (self.toggle && self.efforts.is_empty()),
+            Reasoning::Max => has("xhigh") || has("max"),
+            Reasoning::Budget(_) => self.budget,
+        }
+    }
+    pub fn hint(&self) -> String {
+        let mut features = vec![];
+        if let Some(n) = self.context {
+            features.push(format!("{}k", n / 1000));
+        }
+        if self.tools == Some(true) {
+            features.push("tools".into());
+        }
+        if self.reasoning == Some(true) {
+            features.push("reasoning".into());
+        }
+        if self.image {
+            features.push("vision".into());
+        }
+        if self.pdf {
+            features.push("PDF".into());
+        }
+        if self.deprecated {
+            features.push("deprecated".into());
+        }
+        features.join(" · ")
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderRegistration {
-    pub id: String,
+    pub id: ProviderId,
     pub api_key: Option<String>,
 }
 
@@ -281,6 +346,25 @@ mod tests {
             handshake.server
         );
         assert!(http::Handshake::new(&endpoint, "", &second).is_none());
+    }
+
+    #[test]
+    fn registrations_accept_only_supported_providers_even_without_credentials() {
+        for id in ProviderId::ALL {
+            let registration = ProviderRegistration { id, api_key: None };
+            let wire = serde_json::to_value(registration).unwrap();
+            assert_eq!(wire["id"], id.id());
+            assert_eq!(
+                serde_json::from_value::<ProviderRegistration>(wire)
+                    .unwrap()
+                    .id,
+                id
+            );
+        }
+        for key in [None, Some("secret")] {
+            let wire = serde_json::json!({"id":"catalog-only", "api_key":key});
+            assert!(serde_json::from_value::<ProviderRegistration>(wire).is_err());
+        }
     }
 
     #[test]

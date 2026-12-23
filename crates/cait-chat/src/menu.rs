@@ -1,4 +1,4 @@
-use cait_client::{QueueId, SessionInfo, ThreadId, ThreadInfo, WorkspaceInfo};
+use cait_client::{ProviderId, QueueId, SessionInfo, ThreadId, ThreadInfo, WorkspaceInfo};
 use cait_core::Reasoning;
 
 use crate::commands::{Command, CommandSet};
@@ -9,7 +9,6 @@ pub enum Page {
     Sessions,
     Threads,
     Fork,
-    New,
     Model,
     Reasoning,
     AutoApprove,
@@ -42,6 +41,7 @@ pub enum Action {
     Attach(Option<ThreadId>),
     Prompt(Prompt),
     Model(String, String),
+    AddProvider(ProviderId),
     Reasoning(Reasoning),
     DropQueue(QueueId),
 }
@@ -126,6 +126,12 @@ impl Menu {
             self.choices.first().map(|c| &c.action),
             Some(Action::Attach(None))
         )
+    }
+
+    pub fn is_models(&self) -> bool {
+        self.choices
+            .first()
+            .is_some_and(|choice| matches!(choice.action, Action::Model(..)))
     }
 
     pub fn is_queue(&self) -> bool {

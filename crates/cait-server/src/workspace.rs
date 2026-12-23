@@ -5,7 +5,7 @@ use std::{
 };
 
 use cait_core::{ToolCall, ToolError, ToolExecutor, Toolbox};
-use cait_tools::{Read, ViewImage, Workspace};
+use cait_tools::{Read, Workspace};
 
 use crate::{Result, Server};
 
@@ -173,8 +173,6 @@ impl Server {
     fn read_only(&self, workspace: Workspace) -> io::Result<WorkspaceTools> {
         let mut tools = Toolbox::new()
             .with(Read::new(workspace.clone()))
-            .map_err(io::Error::other)?
-            .with(ViewImage::new(workspace.clone()))
             .map_err(io::Error::other)?;
         crate::skills::register(self.config_dir(), &workspace, &mut tools)
             .map_err(io::Error::other)?;
@@ -257,7 +255,7 @@ mod tests {
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<_>>(),
-            ["read", "view_image", "write", "edit", "bash"]
+            ["read", "write", "edit", "bash"]
         );
         assert!(
             server
@@ -275,7 +273,7 @@ mod tests {
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
         let storage = dir.path().join("storage");
-        std::fs::create_dir(&storage).unwrap();
+        assert!(storage.is_dir());
         for path in [
             alias,
             storage,
@@ -386,9 +384,8 @@ mod tests {
             .unwrap();
         for path in [&parent, &protected, &child] {
             let specs = server.bound_tools(path).unwrap().local.specs();
-            assert_eq!(specs.len(), 2);
+            assert_eq!(specs.len(), 1);
             assert_eq!(specs[0].name, "read");
-            assert_eq!(specs[1].name, "view_image");
         }
         let tools = server.bound_tools(&sibling).unwrap();
         assert!(tools.external.is_none());
@@ -429,7 +426,7 @@ mod tests {
             .with_configured_workspace()
             .unwrap();
         let tools = server.workspaces.unwrap().legacy.local;
-        assert_eq!(tools.specs().len(), 2);
+        assert_eq!(tools.specs().len(), 1);
         let read = |path: &str| ToolCall::new("1", "read", json!({"path": path}));
         let ctx = ToolContext::default();
         assert!(

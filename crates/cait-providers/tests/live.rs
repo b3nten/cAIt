@@ -5,7 +5,7 @@
 //! is safe on a machine that has neither:
 //!
 //! ```text
-//! DEEPSEEK_API_KEY=... cargo test -p cait-core --test live -- --ignored
+//! DEEPSEEK_API_KEY=... cargo test -p cait-providers --test live -- --ignored
 //! ```
 //!
 //! What they are for: the adapter is the one place where our types meet another
@@ -13,16 +13,18 @@
 //! model can catch — how a tool call really arrives, whether the stop reason
 //! and the usage really come back at the end.
 
-use cait_core::model::genai::{GenaiModel, Provider};
 use cait_core::{CompletionRequest, Model, Reasoning, ResponseFormat, StopReason, ToolSpec};
+use cait_providers::{ProviderId, ProviderModel};
 
-fn model() -> Option<GenaiModel> {
+fn model() -> Option<ProviderModel> {
     if std::env::var("DEEPSEEK_API_KEY").is_err() {
         eprintln!("skipped: DEEPSEEK_API_KEY is not set");
         return None;
     }
-    let provider = Provider::deepseek().with_key_from_env("DEEPSEEK_API_KEY");
-    Some(GenaiModel::new(provider, "deepseek-flash").expect("the model should build"))
+    let provider = ProviderId::DeepSeek
+        .config()
+        .with_key_from_env("DEEPSEEK_API_KEY");
+    Some(ProviderModel::new(provider, "deepseek-flash").expect("the model should build"))
 }
 
 fn read_tool() -> ToolSpec {
@@ -69,8 +71,10 @@ async fn a_reasoning_setting_is_accepted_and_the_thinking_comes_back() {
         eprintln!("skipped: DEEPSEEK_API_KEY is not set");
         return;
     }
-    let provider = Provider::deepseek().with_key_from_env("DEEPSEEK_API_KEY");
-    let model = GenaiModel::new(provider, "deepseek-reasoner").expect("the model should build");
+    let provider = ProviderId::DeepSeek
+        .config()
+        .with_key_from_env("DEEPSEEK_API_KEY");
+    let model = ProviderModel::new(provider, "deepseek-reasoner").expect("the model should build");
     let answer = model
         .complete(
             &CompletionRequest::user("How many r's are in the word strawberry? Just the number.")

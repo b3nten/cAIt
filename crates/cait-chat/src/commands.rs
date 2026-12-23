@@ -181,6 +181,28 @@ fn parse_reasoning(args: &str) -> Result<Reasoning> {
 }
 
 command! {
+    add_provider {
+        name: "provider",
+        hint: "Add provider · /provider add [id]",
+        args: optional,
+    }
+
+    async fn run(app, args) {
+        let mut words = args.split_whitespace();
+        let usage = "Use /provider add [id] [--catalog-only]. Enter keys only in the masked prompt.";
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (None | Some("add"), None, None, None) => app.provider_picker(),
+            (Some("add"), Some(name), flag @ (None | Some("--catalog-only")), None) => {
+                let id = name.to_ascii_lowercase().parse().map_err(|_| "Unsupported provider. Use /provider add to choose one.")?;
+                app.add_provider(id, flag.is_some());
+            }
+            _ => return Err(usage.into()),
+        }
+        Ok(())
+    }
+}
+
+command! {
     model {
         name: "model",
         hint: "Choose model · /model [provider:]model",
@@ -302,12 +324,15 @@ command! {
 command! {
     new {
         name: "new",
-        hint: "Start a new session",
-        args: none,
+        hint: "Start a new session · /new [title]",
+        args: optional,
     }
 
-    async fn run(app, _args) {
-        app.open_page(Page::New).await
+    async fn run(app, args) {
+        if args.contains(char::is_control) {
+            return Err("Enter a single-line title: /new [title]".into());
+        }
+        app.start_session((!args.is_empty()).then_some(args)).await
     }
 }
 
@@ -320,6 +345,18 @@ command! {
 
     async fn run(app, _args) {
         app.open_page(Page::Status).await
+    }
+}
+
+command! {
+    dump {
+        name: "dump",
+        hint: "Save thread as RON · /dump <path>",
+        args: required,
+    }
+
+    async fn run(app, args) {
+        app.dump(args).await
     }
 }
 
@@ -537,6 +574,7 @@ pub mod session_list {
     /// Commands available from the session browser.
     pub static COMMANDS: CommandSet = CommandSet::new(&[
         &super::model,
+        &super::add_provider,
         &super::auto_approve,
         &super::reasoning,
         &super::workspaces,
@@ -554,6 +592,7 @@ pub mod chat {
     /// Commands available while a session is open.
     pub static COMMANDS: CommandSet = CommandSet::new(&[
         &super::model,
+        &super::add_provider,
         &super::auto_approve,
         &super::reasoning,
         &super::workspaces,
@@ -564,6 +603,7 @@ pub mod chat {
         &super::title,
         &super::new,
         &super::status,
+        &super::dump,
         &super::compact,
         &super::steer,
         &super::retry,
@@ -652,7 +692,7 @@ mod tests {
         let chat_commands = &chat::COMMANDS;
         let list_commands = &session_list::COMMANDS;
         for name in [
-            "threads", "fork", "title", "status", "compact", "steer", "retry", "queue",
+            "threads", "fork", "title", "status", "dump", "compact", "steer", "retry", "queue",
         ] {
             assert!(chat_commands.lookup(name).is_some(), "{name}");
             assert!(list_commands.lookup(name).is_none(), "{name}");

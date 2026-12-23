@@ -186,7 +186,7 @@ impl Store {
             2 => tx
                 .execute_batch("ALTER TABLE sessions DROP COLUMN mode;")
                 .map_err(sql_error)?,
-            3..=9 => (),
+            3..=11 => (),
             _ => {
                 return Err(io::Error::other(format!(
                     "unsupported storage version {version}"
@@ -223,6 +223,10 @@ impl Store {
                     .map_err(sql_error)?;
             }
         }
+        // NULL preserves the tool set of existing and imported sessions.
+        if version < 10 {
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN web_backend TEXT CHECK(web_backend IN ('generic','deepseek'));").map_err(sql_error)?;
+        }
         if version == 0 {
             migrate(&tx, &dir.join("sessions"))?;
         }
@@ -240,6 +244,20 @@ impl Store {
                  DROP TABLE messages;
                  ALTER TABLE threads DROP COLUMN checkpoint;
                  PRAGMA user_version = 9;",
+            )
+            .map_err(sql_error)?;
+        }
+        if version < 10 {
+            tx.execute_batch("PRAGMA user_version = 10;")
+                .map_err(sql_error)?;
+        }
+        if version < 11 {
+            tx.execute_batch(
+                "CREATE TABLE providers (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    registration TEXT NOT NULL
+                );
+                PRAGMA user_version = 11;",
             )
             .map_err(sql_error)?;
         }
@@ -263,6 +281,20 @@ impl Store {
         let result = f(&tx)?;
         tx.commit().map_err(sql_error)?;
         Ok(result)
+    }
+
+    pub fn providers(&self) -> io::Result<crate::registry::Providers> {
+        let rows = query(
+            &*self.db()?,
+            "SELECT id, registration FROM providers",
+            [],
+            |row| Ok((row.get(0)?, decode(row, 1)?)),
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
+    pub fn save_provider(&self, id: &str, entry: &crate::registry::Registered) -> io::Result<()> {
+        self.write(|db| save_provider(db, id, entry))
     }
 
     pub fn workspaces(&self) -> io::Result<Vec<WorkspaceInfo>> {
@@ -329,8 +361,28 @@ impl Store {
         )
     }
 
+    pub fn web_backend(&self, id: u64) -> io::Result<Option<String>> {
+        self.db()?
+            .query_row(
+                "SELECT web_backend FROM sessions WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)
+    }
+
+    #[cfg(test)]
     pub fn create_session(&self, workspace_id: u64, title: &str) -> io::Result<SessionInfo> {
-        insert_session(&*self.db()?, workspace_id, label(title)?)
+        self.create_session_with_web(workspace_id, title, None)
+    }
+
+    pub fn create_session_with_web(
+        &self,
+        workspace_id: u64,
+        title: &str,
+        web: Option<&str>,
+    ) -> io::Result<SessionInfo> {
+        insert_session(&*self.db()?, workspace_id, label(title)?, web)
     }
 
     pub fn delete_session(&self, id: u64) -> io::Result<()> {
@@ -438,12 +490,22 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     pub fn create_thread(
         &self,
         session_id: Option<u64>,
         options: SessionOptions,
     ) -> io::Result<ThreadInfo> {
-        self.write(|db| insert_thread(db, next_thread_id(db)?, session_id, options))
+        self.create_thread_with_web(session_id, options, None)
+    }
+
+    pub fn create_thread_with_web(
+        &self,
+        session_id: Option<u64>,
+        options: SessionOptions,
+        web: Option<&str>,
+    ) -> io::Result<ThreadInfo> {
+        self.write(|db| insert_thread(db, next_thread_id(db)?, session_id, options, web))
     }
 
     pub fn fork_thread(&self, id: ThreadId) -> io::Result<ThreadInfo> {
@@ -629,6 +691,17 @@ impl Store {
     }
 }
 
+// A registration and its model catalog are refreshed as a single snapshot.
+fn save_provider(db: &Connection, id: &str, entry: &crate::registry::Registered) -> io::Result<()> {
+    db.execute(
+        "INSERT INTO providers (id, registration) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET registration = excluded.registration",
+        params![id, serde_json::to_string(entry)?],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
 fn sql_error(err: rusqlite::Error) -> io::Error {
     match err {
         rusqlite::Error::QueryReturnedNoRows => {
@@ -727,13 +800,18 @@ fn read_thread(db: &Connection, id: ThreadId) -> io::Result<ThreadInfo> {
     .map_err(sql_error)
 }
 
-fn insert_session(db: &Connection, workspace_id: u64, title: &str) -> io::Result<SessionInfo> {
+fn insert_session(
+    db: &Connection,
+    workspace_id: u64,
+    title: &str,
+    web: Option<&str>,
+) -> io::Result<SessionInfo> {
     db.query_row(
-        "INSERT INTO sessions(id, workspace_id, title)
-         SELECT coalesce(max(id), 0) + 1, ?, ? FROM
+        "INSERT INTO sessions(id, workspace_id, title, web_backend)
+         SELECT coalesce(max(id), 0) + 1, ?, ?, ? FROM
              (SELECT max(id) AS id FROM sessions UNION ALL SELECT session_id FROM deleted_ids)
          RETURNING id, workspace_id, title, auto_approve, main_thread_id",
-        params![workspace_id, title],
+        params![workspace_id, title, web],
         session_row,
     )
     .map_err(sql_error)
@@ -763,10 +841,11 @@ fn insert_thread(
     id: ThreadId,
     session_id: Option<u64>,
     options: SessionOptions,
+    web: Option<&str>,
 ) -> io::Result<ThreadInfo> {
     let session_id = match session_id {
         Some(id) => id,
-        None => insert_session(db, DEFAULT_WORKSPACE, &format!("Session {id}"))?.id,
+        None => insert_session(db, DEFAULT_WORKSPACE, &format!("Session {id}"), web)?.id,
     };
     let thread = db
         .query_row(
@@ -1035,7 +1114,7 @@ fn migrate(db: &Connection, dir: &Path) -> io::Result<()> {
                 format!("legacy session {id} has a mismatched ID"),
             ));
         }
-        insert_thread(db, id, None, snapshot.options)?;
+        insert_thread(db, id, None, snapshot.options, None)?;
         append(db, id, &snapshot.history)?;
         if let Some(checkpoint) = snapshot.checkpoint {
             update_checkpoint(db, id, &checkpoint)?;
@@ -1065,6 +1144,30 @@ mod tests {
         messages: impl IntoIterator<Item = Message>,
     ) -> io::Result<()> {
         store.save(id, Some(options), None, &message_items(messages))
+    }
+
+    #[test]
+    fn web_backend_is_frozen_for_the_whole_session() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let legacy = store.create_session(DEFAULT_WORKSPACE, "Legacy")?;
+        let session =
+            store.create_session_with_web(DEFAULT_WORKSPACE, "Generic", Some("generic"))?;
+        let thread = store.create_thread_with_web(Some(session.id), options(), None)?;
+        let fork = store.fork_thread(thread.id)?;
+        let implicit = store.create_thread_with_web(None, options(), Some("deepseek"))?;
+        drop(store);
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.web_backend(legacy.id)?, None);
+        assert_eq!(
+            store.web_backend(fork.session_id)?.as_deref(),
+            Some("generic")
+        );
+        assert_eq!(
+            store.web_backend(implicit.session_id)?.as_deref(),
+            Some("deepseek")
+        );
+        Ok(())
     }
 
     fn old_thread(db: &Connection, id: ThreadId, session_id: u64) -> io::Result<()> {

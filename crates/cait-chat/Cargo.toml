@@ -6,12 +6,15 @@ edition.workspace = true
 [dependencies]
 arboard = { version = "3", default-features = false }
 cait-client.workspace = true
+cait-auth.workspace = true
 cait-core.workspace = true
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30"
+ron.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 unicode-segmentation = "1"
 unicode-width = "0.2"
@@ -19,4 +22,3 @@ unicode-width = "0.2"
 [dev-dependencies]
 cait-core = { workspace = true, features = ["testing"] }
 cait-server.workspace = true
-tempfile.workspace = true

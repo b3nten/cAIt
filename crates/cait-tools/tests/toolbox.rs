@@ -175,7 +175,7 @@ async fn scoped_coding_advertises_approval_but_never_grants_external_access() {
     let standalone = coding(workspace).unwrap();
     let specs = tools.specs();
     let ordinary = standalone.specs();
-    assert_eq!(specs.len(), 5);
+    assert_eq!(specs.len(), 4);
     for (spec, plain) in specs.iter().zip(ordinary) {
         if spec.name == "bash" {
             assert_eq!(spec, &plain);
@@ -201,7 +201,7 @@ async fn coding_exposes_four_tools_and_no_escalation_switch() {
     let tools = coding(Workspace::new(dir.path()).unwrap()).unwrap();
     let specs = tools.specs();
     let names: Vec<_> = specs.iter().map(|spec| spec.name.as_str()).collect();
-    assert_eq!(names, ["read", "view_image", "write", "edit", "bash"]);
+    assert_eq!(names, ["read", "write", "edit", "bash"]);
     for spec in specs {
         assert_eq!(spec.schema["additionalProperties"], false);
         assert!(spec.schema["properties"].get("sandbox").is_none());

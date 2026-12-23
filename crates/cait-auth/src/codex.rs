@@ -118,23 +118,38 @@ async fn bind_callback(ports: &[u16]) -> io::Result<tokio::net::TcpListener> {
 }
 
 pub async fn authorize() -> io::Result<String> {
+    login(true).await
+}
+
+/// Browser-only sign-in for full-screen clients. Never print to their terminal.
+pub async fn authorize_in_chat() -> io::Result<String> {
+    login(false).await
+}
+
+async fn login(show_url: bool) -> io::Result<String> {
     let listener = bind_callback(&CALLBACK_PORTS).await?;
     let port = listener.local_addr()?.port();
     let redirect = format!("http://localhost:{port}{CALLBACK_PATH}");
     let state = random_string()?;
     let verifier = random_string()?;
     let url = authorization_url(&redirect, &challenge(&verifier), &state);
-    println!("Open this URL in your browser:\n\n  {url}\n");
-    let login_url = url.clone();
-    let browser = tokio::task::spawn_blocking(move || {
-        if let Err(error) = webbrowser::open(&login_url) {
-            eprintln!("Could not open browser: {error}");
+    if show_url {
+        println!("Open this URL in your browser:\n\n  {url}\n");
+    }
+    if let Err(error) = tokio::task::spawn_blocking(move || webbrowser::open(&url))
+        .await
+        .map_err(io::Error::other)?
+    {
+        if !show_url {
+            return Err(io::Error::other(
+                "Could not open browser; try cait provider add codex",
+            ));
         }
-    });
+        eprintln!("Could not open browser: {error}");
+    }
     let code = tokio::time::timeout(CALLBACK_TIMEOUT, receive(listener, state))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Codex login timed out"))??;
-    let _ = browser.await;
     let tokens = request_tokens(
         TOKEN_URL,
         &[
@@ -164,7 +179,7 @@ struct TokenResponse {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Tokens {
+pub struct Tokens {
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -184,7 +199,7 @@ impl std::fmt::Debug for Tokens {
 }
 
 impl Tokens {
-    pub(crate) fn parse(serialized: &str) -> io::Result<Self> {
+    pub fn parse(serialized: &str) -> io::Result<Self> {
         let tokens: Self =
             serde_json::from_str(serialized).map_err(|_| invalid("invalid Codex credential"))?;
         tokens.validate()?;
@@ -208,15 +223,15 @@ impl Tokens {
         Ok(())
     }
 
-    pub(crate) fn access_token(&self) -> &str {
+    pub fn access_token(&self) -> &str {
         &self.access_token
     }
 
-    pub(crate) fn account_id(&self) -> &str {
+    pub fn account_id(&self) -> &str {
         self.account_id.as_deref().unwrap_or_default()
     }
 
-    pub(crate) async fn refresh_if_needed(&mut self) -> io::Result<bool> {
+    pub async fn refresh_if_needed(&mut self) -> io::Result<bool> {
         self.refresh_if_needed_at(TOKEN_URL).await
     }
 

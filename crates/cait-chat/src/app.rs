@@ -5,8 +5,9 @@ use std::{
 
 use cait_client::{
     Approval, CancelScope, Client, Command, CompactionOutcome, CompactionRecord, EventKind,
-    PendingKind, PendingMessage, QueueId, ReviewEvent, ServerEvent, Session, SessionInfo,
-    SessionOptions, SettingsChange, StatusReport, ThreadId, ThreadInfo, TurnOutcome, WorkspaceInfo,
+    PendingKind, PendingMessage, ProviderId, ProviderInfo, QueueId, ReviewEvent, ServerEvent,
+    Session, SessionInfo, SessionOptions, SettingsChange, StatusReport, ThreadId, ThreadInfo,
+    TurnOutcome, WorkspaceInfo,
 };
 use cait_core::{Delta, Reasoning};
 use crossterm::event::{
@@ -20,6 +21,7 @@ use crate::{
     commands::{self, Command as SlashCommand, CommandSet},
     input::Input,
     menu::{Action, Choice, Menu, Page, Prompt},
+    provider::Registration,
     transcript::Transcript,
 };
 
@@ -39,10 +41,11 @@ type DraftKey = (u64, Option<ThreadId>);
 const SETTINGS_PENDING: &str = "Settings will change after this round";
 
 pub struct App {
-    client: Client,
+    pub(super) client: Client,
+    pub registration: Option<Registration>,
     pub live: Option<Session>,
     pub workspace: WorkspaceInfo,
-    pub sessions: Vec<(WorkspaceInfo, SessionInfo)>,
+    pub sessions: Vec<SessionInfo>,
     pub selected: usize,
     pub deleting: Option<Deletion>,
     pub deletion_shown: bool,
@@ -85,6 +88,7 @@ impl App {
     pub fn new(client: Client, options: SessionOptions, workspace: WorkspaceInfo) -> Self {
         Self {
             client,
+            registration: None,
             options,
             workspace,
             live: None,
@@ -515,14 +519,35 @@ impl App {
         }
     }
 
-    async fn new_session(&mut self) -> Result<()> {
+    pub(crate) async fn start(&mut self, new_session: Option<String>) -> Result<()> {
+        let Some(prompt) = new_session else {
+            return self.show_sessions().await;
+        };
+        self.start_session(None).await?;
+        self.input.paste(prompt);
+        Ok(())
+    }
+
+    pub(crate) async fn start_session(&mut self, title: Option<&str>) -> Result<()> {
+        self.new_session(title).await?;
+        if let Err(error) = self.switch_thread(None).await {
+            self.error(error.to_string());
+        }
+        Ok(())
+    }
+
+    async fn new_session(&mut self, title: Option<&str>) -> Result<()> {
         if self.workspace.directory.is_none() {
             return Err("Choose a directory in /workspaces first".into());
         }
         let mut session = self
             .client
-            .create_session(self.workspace.id, "New session")
+            .create_session(self.workspace.id, title.unwrap_or("New session"))
             .await?;
+        if let Some(title) = title {
+            // Lock the title before the main thread inherits it.
+            session = self.client.set_title(session.id, title).await?;
+        }
         if std::mem::take(&mut self.next_auto_approve) {
             session = self.client.set_auto_approve(session.id, true).await?;
         }
@@ -542,7 +567,7 @@ impl App {
                 return Err("Use /reconnect to resume this thread first".into());
             }
             if self.on_list() {
-                self.new_session().await?;
+                self.new_session(None).await?;
             }
             let pending = self.draft_key();
             self.switch_thread(None).await?;
@@ -710,6 +735,39 @@ impl App {
         self.open(page).await
     }
 
+    pub(crate) fn provider_picker(&mut self) {
+        let choices = ProviderId::ALL
+            .into_iter()
+            .map(|id| {
+                let hint = if id == ProviderId::Codex {
+                    "Browser sign-in"
+                } else {
+                    "API key"
+                };
+                Choice::new(id.id(), hint, Action::AddProvider(id))
+            })
+            .collect();
+        self.menus.push(Menu::new("Add provider", choices));
+    }
+
+    pub(crate) fn add_provider(&mut self, id: ProviderId, catalog_only: bool) {
+        self.notice = None;
+        self.registration = Some(Registration::start(id, catalog_only, &self.client));
+    }
+
+    pub fn registration_result(&mut self, result: Result<Option<ProviderInfo>>) {
+        match result {
+            Ok(None) => return, // Browser login finished; saving the credential next.
+            Ok(Some(info)) => self.note(format!(
+                "{} registered · {} agent models · /model to choose",
+                info.id,
+                info.models.len()
+            )),
+            Err(error) => self.error(error.to_string()),
+        }
+        self.registration = None;
+    }
+
     pub(crate) async fn set_model(
         &mut self,
         provider: Option<String>,
@@ -749,6 +807,47 @@ impl App {
             );
             self.note("Session title updated");
         }
+        Ok(())
+    }
+
+    pub(crate) async fn dump(&mut self, path: &str) -> Result<()> {
+        use std::path::{Component, Path};
+
+        let thread = self.thread.ok_or("Open a thread first")?;
+        let root = self
+            .workspace
+            .directory
+            .as_ref()
+            .ok_or("Choose a workspace directory first")?;
+        let relative = Path::new(path);
+        if path.contains(char::is_control)
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err("Use /dump <path> with a workspace-relative file path".into());
+        }
+        let name = relative.file_name().ok_or("Use /dump <path>")?;
+        let root = tokio::fs::canonicalize(root).await?;
+        let parent = tokio::fs::canonicalize(root.join(relative.parent().unwrap())).await?;
+        if !parent.starts_with(&root) {
+            return Err("Dump destination must be inside the workspace".into());
+        }
+
+        // The live connection's snapshot only reflects the time it was opened.
+        let fresh = self.client.attach(thread).await?;
+        let text = ron::ser::to_string_pretty(fresh.snapshot(), ron::ser::PrettyConfig::default())?;
+        let destination = parent.join(name);
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(text.as_bytes())?;
+            file.persist_noclobber(destination)?;
+            Ok(())
+        })
+        .await?
+        .map_err(|e| format!("Could not save {path}: {e}"))?;
+        self.note(format!("Saved thread to {path}"));
         Ok(())
     }
 
@@ -839,37 +938,36 @@ impl App {
     }
 
     async fn browse(&mut self, active: WorkspaceInfo) -> Result<()> {
-        let mut workspaces = self.client.workspaces().await?;
-        workspaces.sort_by_key(|w| (w.id != active.id, w.id));
-        let mut rows = vec![];
-        for workspace in workspaces {
-            let mut sessions = self.client.sessions(workspace.id).await?;
-            sessions.sort_by_key(|s| std::cmp::Reverse(s.id));
-            rows.extend(sessions.into_iter().map(|s| (workspace.clone(), s)));
-        }
+        let mut sessions = self.client.sessions(active.id).await?;
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.id));
         self.selected = self
             .session
             .as_ref()
             .filter(|s| s.workspace_id == active.id)
-            .and_then(|s| rows.iter().position(|(_, row)| row.id == s.id))
+            .and_then(|s| sessions.iter().position(|row| row.id == s.id))
             .unwrap_or_default();
-        self.sessions = rows;
+        self.sessions = sessions;
         self.workspace = active;
         self.change_chat(None, None);
         Ok(())
     }
 
     async fn enter_selected(&mut self) -> Result<()> {
-        let Some((workspace, session)) = self.sessions.get(self.selected).cloned() else {
+        let Some(session) = self.sessions.get(self.selected) else {
             return Ok(());
         };
-        let session = Self::session_info(&self.client, workspace.id, session.id).await?;
+        let session = Self::session_info(&self.client, self.workspace.id, session.id).await?;
         let live = match session.main_thread_id {
             Some(main) => Some(self.client.attach(main).await?),
             None => None,
         };
-        self.attached(self.client.clone(), workspace, session.id, live)
-            .await
+        self.attached(
+            self.client.clone(),
+            self.workspace.clone(),
+            session.id,
+            live,
+        )
+        .await
     }
 
     fn update_thread(&mut self, thread: ThreadInfo) {
@@ -967,7 +1065,7 @@ impl App {
             Deletion::Session(session) => {
                 self.client.delete_session(session.id).await?;
                 self.drafts.retain(|(id, _), _| *id != session.id);
-                self.sessions.retain(|(_, row)| row.id != session.id);
+                self.sessions.retain(|row| row.id != session.id);
                 self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
                 self.session_rows.clear();
                 Ok(())
@@ -1000,12 +1098,6 @@ impl App {
             }
             Page::Sessions => self.show_sessions().await?,
             Page::Threads => self.threads().await?,
-            Page::New => {
-                self.new_session().await?;
-                if let Err(error) = self.switch_thread(None).await {
-                    self.error(error.to_string());
-                }
-            }
             Page::Fork => {
                 let id = self.thread.ok_or("Open a thread first")?;
                 let fork = self.client.fork_thread(id).await?;
@@ -1024,21 +1116,30 @@ impl App {
                     for model in p.models {
                         choices.push(Choice::new(
                             model.clone(),
-                            &p.id,
+                            p.details
+                                .get(&model)
+                                .map(|d| format!("{} · {}", p.id, d.hint()))
+                                .unwrap_or_else(|| p.id.clone()),
                             Action::Model(p.id.clone(), model),
                         ));
                     }
                 }
                 choices.sort_by(|a, b| {
+                    fn provider(choice: &Choice) -> &str {
+                        match &choice.action {
+                            Action::Model(id, _) => id,
+                            _ => "",
+                        }
+                    }
                     let rank = |item: &Choice| {
                         (
-                            item.hint != self.options.provider,
+                            provider(item) != self.options.provider,
                             item.label != self.options.model,
                         )
                     };
                     rank(a)
                         .cmp(&rank(b))
-                        .then_with(|| a.hint.cmp(&b.hint))
+                        .then_with(|| provider(a).cmp(provider(b)))
                         .then_with(|| a.label.cmp(&b.label))
                 });
                 choices.push(Choice::new(
@@ -1054,6 +1155,13 @@ impl App {
                 self.menus.push(Menu::new(title, choices));
             }
             Page::Reasoning => {
+                // Metadata is optional: the local draft controls must work while disconnected.
+                let catalog = self.client.providers().await.unwrap_or_default();
+                let details = catalog
+                    .iter()
+                    .find(|p| p.id == self.options.provider)
+                    .and_then(|p| p.details.get(&self.options.model));
+                let available = |level| details.is_none_or(|info| info.allows(level));
                 let mut choices = vec![];
                 for level in [
                     Reasoning::Off,
@@ -1062,6 +1170,9 @@ impl App {
                     Reasoning::High,
                     Reasoning::Max,
                 ] {
+                    if !available(level) {
+                        continue;
+                    }
                     let current = if self.options.reasoning == Some(level) {
                         "current"
                     } else {
@@ -1073,11 +1184,17 @@ impl App {
                         Action::Reasoning(level),
                     ));
                 }
-                choices.push(Choice::new(
-                    "Custom budget",
-                    "tokens",
-                    Action::Prompt(Prompt::Budget),
-                ));
+                if available(Reasoning::Budget(1)) {
+                    choices.push(Choice::new(
+                        "Custom budget",
+                        "tokens",
+                        Action::Prompt(Prompt::Budget),
+                    ));
+                }
+                if choices.is_empty() {
+                    self.note("No adjustable reasoning levels for this model");
+                    return Ok(());
+                }
                 self.menus.push(Menu::fixed("Reasoning", choices));
             }
             Page::AutoApprove => {
@@ -1171,6 +1288,7 @@ impl App {
                 self.prompt = Some((prompt, Input::default()));
                 return Ok(());
             }
+            Action::AddProvider(id) => self.add_provider(id, false),
             Action::Model(provider, model) => self.settings(Some((provider, model)), None).await?,
             Action::Reasoning(level) => self.settings(None, Some(level)).await?,
             Action::DropQueue(id) => self.drop_pending(id).await?,
@@ -1303,6 +1421,18 @@ impl App {
                     return Ok(());
                 }
             }
+        }
+        if self.approvals.is_empty()
+            && self.menus.is_empty()
+            && !self.on_list()
+            && let Some(text) = self.transcript.mouse(event)
+        {
+            if self.input.copy(text) {
+                self.note("Copied to clipboard");
+            } else {
+                self.error("Failed to copy to clipboard".into());
+            }
+            return Ok(());
         }
         let target = self
             .toggle_rows
@@ -1554,7 +1684,8 @@ impl App {
                 self.deleting = self
                     .sessions
                     .get(self.selected)
-                    .map(|(_, row)| Deletion::Session(row.clone()));
+                    .cloned()
+                    .map(Deletion::Session);
             }
             KeyCode::Esc if !on_list && self.input.key(key) => (),
             KeyCode::Esc if self.busy() => {
@@ -1587,6 +1718,20 @@ impl App {
     }
 
     pub async fn handle(&mut self, event: Event) -> Result<()> {
+        if self.approvals.is_empty()
+            && let Some(registration) = &mut self.registration
+        {
+            if matches!(&event, Event::Key(key) if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                self.quit = true;
+            } else {
+                self.notice = None;
+                if registration.handle(event, &self.client)? {
+                    self.registration = None;
+                }
+            }
+            return Ok(());
+        }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key).await?,
             Event::Resize(..) => {

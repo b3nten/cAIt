@@ -1,7 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use cait_client::{Client, EventKind, IdleReason, ServerEvent, Session, SessionOptions};
-use cait_core::{Script, ScriptedModel};
+use cait_core::{
+    CompletionRequest, CompletionStream, Model, ModelSpec, Reasoning, Script, ScriptedModel,
+};
 use cait_server::{Config, Server};
 use tokio::time::timeout;
 
@@ -26,18 +28,47 @@ async fn next_title(thread: &mut Session) -> String {
     }
 }
 
+// Chat and title requests may arrive in either order on the current model.
+struct ChatModel {
+    chat: ScriptedModel,
+    titles: ScriptedModel,
+}
+
+#[async_trait::async_trait]
+impl Model for ChatModel {
+    fn spec(&self) -> &ModelSpec {
+        self.chat.spec()
+    }
+
+    async fn stream(&self, request: &CompletionRequest) -> cait_core::Result<CompletionStream> {
+        if request
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("Private system instructions"))
+        {
+            self.chat.stream(request).await
+        } else {
+            self.titles.stream(request).await
+        }
+    }
+}
+
 #[tokio::test]
 async fn each_thread_generates_one_title_and_only_main_names_the_session() {
     let dir = tempfile::tempdir().unwrap();
-    let model = Arc::new(ScriptedModel::new(vec![
-        Script::says("side reply"),
-        Script::says("Side discussion"),
-        Script::says("Added tests"),
-        Script::says("\"Parser coverage\""),
-        Script::says("Checked"),
-        Script::says("Here is why"),
-        Script::says("Understanding test cases"),
-    ]));
+    let model = Arc::new(ChatModel {
+        chat: ScriptedModel::new(vec![
+            Script::says("side reply"),
+            Script::says("Added tests"),
+            Script::says("Checked"),
+            Script::says("Here is why"),
+        ]),
+        titles: ScriptedModel::new(vec![
+            Script::says("Side discussion"),
+            Script::says("\"Parser coverage\""),
+            Script::says("Understanding test cases"),
+        ]),
+    });
     let provider = model.clone();
     let listener = Server::load_or_init_in(dir.path())
         .unwrap()
@@ -51,6 +82,7 @@ async fn each_thread_generates_one_title_and_only_main_names_the_session() {
         let session = client.create_session(1, "New").await.unwrap();
         let mut options = SessionOptions::new("mock", "main");
         options.system = Some("Private system instructions".into());
+        options.reasoning = Some(Reasoning::High);
         let mut main = client
             .create_thread(session.id, options.clone())
             .await
@@ -74,7 +106,6 @@ async fn each_thread_generates_one_title_and_only_main_names_the_session() {
         turn(&mut main, "Please test the parser.").await;
         assert_eq!(next_title(&mut side).await, "test the parser");
         assert_eq!(next_title(&mut side).await, "Parser coverage");
-        assert_eq!(next_title(&mut main).await, "Parser coverage");
         turn(&mut main, "Check the output").await;
         assert_eq!(
             client.sessions(1).await.unwrap()[0].title,
@@ -91,7 +122,11 @@ async fn each_thread_generates_one_title_and_only_main_names_the_session() {
         let fork = client.fork_thread(main.id()).await.unwrap();
         let mut questions = client.attach(fork.id).await.unwrap();
         assert_eq!(questions.snapshot().messages(), history);
-        turn(&mut questions, "Why these tests?").await;
+        questions.say("Why these tests?").await.unwrap();
+        assert_eq!(
+            next_thread_title(&mut questions).await,
+            (fork.id, "Why these tests".into())
+        );
         assert_eq!(
             next_thread_title(&mut questions).await,
             (fork.id, "Understanding test cases".into())
@@ -100,20 +135,48 @@ async fn each_thread_generates_one_title_and_only_main_names_the_session() {
         assert_eq!(threads[0].title, "Parser coverage");
         assert_eq!(threads[1].title, "Side discussion");
         assert_eq!(threads[2].title, "Understanding test cases");
-        let requests = model.requests();
-        assert_eq!(requests.len(), 7);
-        assert_eq!(
-            requests[6].messages[0].text(),
-            "User: Why these tests?\nAssistant: Here is why"
-        );
-        let title = &requests[3];
+        let requests = model.titles.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].messages[0].text(), "Why these tests?");
+        let title = &requests[1];
+        assert_eq!(title.reasoning, Some(Reasoning::Low));
+        assert_eq!(model.chat.requests()[1].reasoning, Some(Reasoning::High));
         assert!(title.tools.is_empty());
         assert_eq!(title.messages.len(), 1);
-        assert_eq!(
-            title.messages[0].text(),
-            "User: Please test the parser.\nAssistant: Added tests"
-        );
+        assert_eq!(title.messages[0].text(), "Please test the parser.");
         assert!(!title.system.as_ref().unwrap().contains("Private"));
+    })
+    .await
+    .unwrap();
+    service.abort();
+}
+
+#[tokio::test]
+async fn title_arrives_while_the_first_reply_is_still_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ChatModel {
+        chat: ScriptedModel::new(vec![Script::hanging("Working")]),
+        titles: ScriptedModel::new(vec![Script::says("Parser repair")]),
+    });
+    let provider = model.clone();
+    let listener = Server::load_or_init_in(dir.path())
+        .unwrap()
+        .with_resolver(move |_, _| Ok(provider.clone()))
+        .bind()
+        .await
+        .unwrap();
+    let client = Client::new(listener.endpoint().clone());
+    let service = tokio::spawn(listener.serve());
+    timeout(Duration::from_secs(5), async {
+        let session = client.create_session(1, "New").await.unwrap();
+        let mut options = SessionOptions::new("mock", "main");
+        options.system = Some("Private system instructions".into());
+        let mut thread = client.create_thread(session.id, options).await.unwrap();
+        thread.say("Fix the parser").await.unwrap();
+        assert_eq!(next_title(&mut thread).await, "Fix the parser");
+        assert_eq!(next_title(&mut thread).await, "Parser repair");
+        assert!(client.attach(thread.id()).await.unwrap().active_at_attach());
+        assert_eq!(model.titles.requests()[0].reasoning, Some(Reasoning::Low));
     })
     .await
     .unwrap();
@@ -165,6 +228,7 @@ async fn a_stalled_named_title_model_does_not_delay_chat_or_renaming() {
         turn(&mut thread, "Next topic").await;
         assert_eq!(client.sessions(1).await.unwrap(), [renamed]);
         assert_eq!(titles.requests().len(), 1);
+        assert_eq!(titles.requests()[0].reasoning, Some(Reasoning::Low));
     })
     .await
     .unwrap();

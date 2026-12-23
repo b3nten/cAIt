@@ -4,7 +4,7 @@ mod edit;
 mod fuzzy;
 mod read;
 mod text;
-mod view_image;
+pub mod web;
 mod workspace;
 mod write;
 
@@ -12,7 +12,6 @@ pub use bash::Bash;
 pub use cait_sandbox::Sandbox;
 pub use edit::Edit;
 pub use read::Read;
-pub use view_image::ViewImage;
 pub use workspace::{Workspace, file_scope};
 pub use write::Write;
 
@@ -31,7 +30,6 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 pub fn files(workspace: Workspace) -> Result<Toolbox, ToolError> {
     Toolbox::new()
         .with(Read::new(workspace.clone()))?
-        .with(ViewImage::new(workspace.clone()))?
         .with(Write::new(workspace.clone()))?
         .with(Edit::new(workspace))
 }

@@ -13,4 +13,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+cait-providers.workspace = true
 cait-core = { workspace = true, features = ["testing"] }

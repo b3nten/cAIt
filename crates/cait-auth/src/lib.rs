@@ -1,3 +1,5 @@
+pub mod codex;
+
 #[cfg(feature = "keychain")]
 use std::io;
 

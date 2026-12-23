@@ -34,6 +34,7 @@ async fn local_tools_and_managed_tools_stay_on_their_respective_hosts() {
     std::fs::write(project.join("notes"), "meeting minutes").unwrap();
     Config {
         read_only_workspace: Some(project),
+        title_model: cait_server::config::TitleModel::Disabled,
         ..Config::default()
     }
     .save(&dir.path().join(Config::FILE_NAME))

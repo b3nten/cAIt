@@ -1,3 +1,6 @@
+mod pdf;
+mod picture;
+
 use crate::args::lenient_opt_i64;
 use crate::{Workspace, args::decode, schema, text::plural};
 use async_trait::async_trait;
@@ -46,7 +49,9 @@ impl Args {
 #[async_trait]
 impl Tool for Read {
     fn spec(&self) -> ToolSpec {
-        let description = "Read a file. The output is line-numbered and ends with a [lines a-b of n] footer that \
+        let description = "Read a file. PNG, JPEG, GIF and WebP images are sent as vision input. \
+            PDFs (up to 3 MiB and 32 pages) are sent as documents when supported, otherwise as extracted text. \
+            For PDF text only, pass offset=1. Offset and limit apply to text, not images. Text is line-numbered and ends with a [lines a-b of n] footer that \
             tells you how to continue: pass offset (1-based line) and limit (line count) to page \
             through a large file. A line longer than 500 bytes is cut with …; read that line alone \
             (limit=1) for up to 8192 bytes of it. Use this rather than cat, sed -n, head or tail. \
@@ -80,11 +85,39 @@ impl Tool for Read {
         let args = Args::parse(args)?;
         let workspace = self.workspace.clone();
         let cancel = ctx.cancel.clone();
+        let input = ctx.input.unwrap_or(cait_core::InputCapabilities::ALL);
         tokio::task::spawn_blocking(move || {
             if cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
-            let file = workspace.read(&args.path)?;
+            let bytes = workspace.read_bytes(&args.path)?;
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            if bytes.starts_with(b"%PDF-") {
+                return pdf::load(bytes, &args, input.pdf, &cancel);
+            }
+            // Some unsupported formats have short ASCII signatures (e.g. P1).
+            // Never misclassify ordinary source files on those prefixes.
+            if matches!(
+                image::guess_format(&bytes),
+                Ok(image::ImageFormat::Png
+                    | image::ImageFormat::Jpeg
+                    | image::ImageFormat::WebP
+                    | image::ImageFormat::Gif)
+            ) {
+                if !input.image {
+                    return Err(ToolError::failed("this model does not accept image input"));
+                }
+                if args.offset.is_some() || args.limit.is_some() {
+                    return Err(ToolError::invalid(
+                        "omit offset and limit when reading an image",
+                    ));
+                }
+                return picture::load(&args.path, bytes, &cancel);
+            }
+            let file = String::from_utf8(bytes)
+                .map_err(|_| ToolError::failed(format!("{}: not valid UTF-8", args.path)))?;
             if file.contains('\0') {
                 return Err(ToolError::failed(format!("{} is a binary file", args.path)));
             }

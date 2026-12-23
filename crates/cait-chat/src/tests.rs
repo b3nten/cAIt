@@ -94,6 +94,96 @@ async fn type_text(app: &mut App, text: &str) {
 }
 
 #[tokio::test]
+async fn provider_add_by_name_masks_credentials_and_preserves_the_draft() {
+    let mut app = fixture();
+    start_chat(&mut app);
+    enter(&mut app, "unsent /provider add mistral").await;
+    assert!(app.menus.is_empty());
+    assert_eq!(message(&app), "unsent ");
+    assert!(render(&mut app, 90, 20).contains("mistral · API key"));
+    assert!(app.handle(key(KeyCode::Enter)).await.is_err());
+    assert!(
+        app.handle(Event::Paste("line\nbreak".into()))
+            .await
+            .is_err()
+    );
+    type_text(&mut app, "secret").await;
+    app.handle(Event::Paste("-key\n".into())).await.unwrap();
+    let screen = render(&mut app, 90, 20);
+    assert!(!screen.contains("secret"));
+    assert!(screen.contains("••••••••••"));
+    app.handle(key(KeyCode::Esc)).await.unwrap();
+    assert!(app.registration.is_none());
+    assert_eq!(message(&app), "unsent ");
+    assert!(app.transcript.is_empty());
+    app.handle(ctrl('z')).await.unwrap();
+    assert!(!message(&app).contains("secret"));
+}
+
+#[tokio::test]
+async fn provider_picker_and_direct_sign_in_work_from_the_session_list() {
+    let mut app = fixture();
+    enter(&mut app, "/provider add").await;
+    let menu = app.menus.last().unwrap();
+    let names: Vec<_> = menu
+        .choices
+        .iter()
+        .map(|choice| choice.label.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        cait_client::ProviderId::ALL.map(cait_client::ProviderId::id)
+    );
+    enter(&mut app, "fireworks").await;
+    assert!(render(&mut app, 90, 20).contains("fireworks-ai · API key"));
+    app.handle(ctrl('c')).await.unwrap();
+    enter(&mut app, "/provider add codex").await;
+    let screen = render(&mut app, 90, 20);
+    assert!(screen.contains("Continue in your browser"));
+    app.handle(key(KeyCode::Esc)).await.unwrap();
+    enter(&mut app, "/provider add codex --catalog-only").await;
+    assert!(render(&mut app, 90, 20).contains("Registering provider"));
+    assert!(app.on_list());
+}
+
+#[tokio::test]
+async fn provider_add_rejects_unknown_ids_and_inline_secrets_locally() {
+    for command in [
+        "/provider add unsupported",
+        "/provider add mistral secret",
+        "/provider add unsupported --catalog-only",
+    ] {
+        let mut app = fixture();
+        start_chat(&mut app);
+        type_text(&mut app, command).await;
+        let err = app.handle(key(KeyCode::Enter)).await.unwrap_err();
+        assert!(!err.to_string().contains("secret"));
+        assert!(app.registration.is_none());
+        assert!(app.transcript.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn provider_submission_keeps_chat_settings_and_displays_the_result() {
+    let mut app = fixture();
+    start_chat(&mut app);
+    enter(&mut app, "/provider add openai").await;
+    enter(&mut app, "test-secret").await;
+    assert!(render(&mut app, 90, 20).contains("Registering provider"));
+    app.registration_result(Ok(Some(cait_client::ProviderInfo {
+        id: "openai".into(),
+        models: vec!["test".into()],
+        details: Default::default(),
+    })));
+    let screen = render(&mut app, 90, 20);
+    assert!(screen.contains("openai registered"));
+    assert!(!screen.contains("test-secret"));
+    assert!(app.registration.is_none());
+    assert_eq!(app.options.provider, "provider");
+    assert!(message(&app).is_empty());
+}
+
+#[tokio::test]
 async fn slash_in_the_middle_preserves_the_draft_and_changes_reasoning() {
     let mut app = fixture();
     start_chat(&mut app);
@@ -146,8 +236,12 @@ async fn title_renames_only_the_active_thread_without_sending_a_message() {
     let (client, server) = scripted_server(&dir, vec![]).await;
     let workspace = client.create_workspace(project.path()).await.unwrap();
     let mut app = App::new(client.clone(), fixture().options, workspace);
-    enter(&mut app, "/new").await;
-    let id = app.session.as_ref().unwrap().id;
+    enter(&mut app, "/new Project notes").await;
+    let session = app.session.as_ref().unwrap();
+    assert_eq!(session.workspace_id, app.workspace.id);
+    assert_eq!(session.title, "Project notes");
+    let id = session.id;
+    assert_eq!(client.threads(id).await.unwrap()[0].title, "Project notes");
     type_text(&mut app, "/title   ").await;
     let error = app.handle(key(KeyCode::Enter)).await.unwrap_err();
     assert!(error.to_string().contains("/title <text>"));
@@ -217,6 +311,29 @@ async fn until_idle(app: &mut App) {
 }
 
 #[tokio::test]
+async fn dump_saves_current_thread_history_inside_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let (client, server) =
+        scripted_server(&dir, vec![cait_core::Script::says("Fresh answer")]).await;
+    let workspace = client.create_workspace(project.path()).await.unwrap();
+    let mut app = App::new(client, fixture().options, workspace);
+    enter(&mut app, "/new").await;
+    enter(&mut app, "First question").await;
+    until_idle(&mut app).await;
+    enter(&mut app, "/dump logs.ron").await;
+    let text = std::fs::read_to_string(project.path().join("logs.ron")).unwrap();
+    let snapshot: cait_client::SessionSnapshot = ron::from_str(&text).unwrap();
+    assert_eq!(Some(snapshot.id), app.thread);
+    assert_eq!(snapshot.messages().len(), 2);
+    assert!(text.contains("First question") && text.contains("Fresh answer"));
+    for path in ["", "../outside.ron", "/outside.ron", "logs.ron"] {
+        assert!(app.dump(path).await.is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn drafts_follow_their_thread_across_thread_and_session_switches() {
     let dir = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -256,6 +373,24 @@ async fn drafts_follow_their_thread_across_thread_and_session_switches() {
     app.handle(key(KeyCode::Enter)).await.unwrap();
     assert_eq!(app.thread, Some(other));
     assert_eq!(message(&app), "other draft ");
+    server.abort();
+}
+
+#[tokio::test]
+async fn new_session_startup_leaves_an_editable_unsent_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let (client, server) = scripted_server(&dir, vec![]).await;
+    let workspace = client.create_workspace(project.path()).await.unwrap();
+    for prompt in ["", "Explain /new"] {
+        let mut app = App::new(client.clone(), fixture().options, workspace.clone());
+        app.start(Some(prompt.into())).await.unwrap();
+        assert!(app.thread.is_some());
+        assert!(app.transcript.is_empty());
+        assert_eq!(message(&app), prompt);
+        app.handle(key(KeyCode::Char('!'))).await.unwrap();
+        assert_eq!(message(&app), format!("{prompt}!"));
+    }
     server.abort();
 }
 
@@ -580,7 +715,12 @@ async fn manual_compaction_preserves_history_and_draft_across_reattach_and_cance
         let screen = render(&mut app, 96, 24);
         assert!(screen.contains("Ignore Foo /quit"), "{screen}");
         assert!(screen.contains("Original answer"));
-        assert!(screen.lines().nth(1).unwrap().contains('~'));
+        assert!(
+            screen
+                .lines()
+                .take_while(|s| !s.trim().is_empty())
+                .any(|s| s.contains('~'))
+        );
         assert!(!screen.contains("900 in"));
 
         app.reconnect(client).await.unwrap();
@@ -789,7 +929,7 @@ async fn inline_model_validates_before_the_first_message_and_allows_correction()
 async fn picker_and_nested_prompt_capture_clicks_over_tool_rows() {
     let mut app = fixture();
     start_chat(&mut app);
-    app.transcript.commit(Message::user("history\n".repeat(7)));
+    app.transcript.commit(Message::user("history\n".repeat(8)));
     app.transcript.commit(Message::tool_use(vec![ToolCall::new(
         "one",
         "read",
@@ -814,6 +954,30 @@ async fn picker_and_nested_prompt_capture_clicks_over_tool_rows() {
     let final_screen = render(&mut app, 96, 24);
     assert!(!final_screen.contains("\"path\""), "{final_screen}");
     assert_eq!(app.input.take(), "draft ");
+}
+
+#[tokio::test]
+async fn model_picker_shows_short_names_and_selects_full_ids_from_details() {
+    use crate::menu::{Action, Choice, Menu};
+
+    let mut app = fixture();
+    let id = "accounts/fireworks/models/deepseek-v4p1-flash";
+    let details = "fireworks-ai · 128k context";
+    let choices = vec![Choice::new(
+        id,
+        details,
+        Action::Model("fireworks-ai".into(), id.into()),
+    )];
+    app.menus.push(Menu::new("Models", choices));
+    let picker = render(&mut app, 40, 16);
+    assert!(!picker.contains("accounts/"));
+    let mut lines = picker.lines();
+    assert!(lines.any(|line| line.contains("› deepseek-v4p1-flash")));
+    assert!(lines.next().unwrap().contains(details));
+    type_text(&mut app, "accounts/").await;
+    let picker = render(&mut app, 40, 16);
+    app.handle(click(&picker, details)).await.unwrap();
+    assert_eq!(app.options.model, id);
 }
 
 #[tokio::test]
@@ -903,6 +1067,34 @@ async fn literal_slashes_are_sent_as_messages_without_executing_commands() {
     server.abort();
 }
 
+#[test]
+fn redrawing_table_over_a_rule_skips_the_second_cell_of_a_wide_emoji() {
+    let mut app = fixture();
+    start_chat(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    app.transcript.streaming =
+        "Provider | Result | Duration\n---|---|---:\nMistral | ⚠️ Missing API key | —".into();
+    let previous = terminal
+        .draw(|frame| app.draw(frame))
+        .unwrap()
+        .buffer
+        .clone();
+    // Move the warning onto what was the bottom border in the previous frame.
+    app.transcript.streaming.insert_str(0, "# Results\n");
+    let next = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
+    let updates = previous.diff(next);
+    let &(x, y, _) = updates
+        .iter()
+        .find(|(_, _, cell)| cell.symbol() == "⚠️")
+        .unwrap();
+    assert_eq!(previous[(x + 1, y)].symbol(), "─");
+    assert!(
+        !updates
+            .iter()
+            .any(|&(col, row, _)| (col, row) == (x + 1, y))
+    );
+}
+
 #[tokio::test]
 async fn approval_dialog_overlays_history_and_preserves_the_draft_until_settled() {
     let mut app = fixture();
@@ -922,7 +1114,7 @@ async fn approval_dialog_overlays_history_and_preserves_the_draft_until_settled(
     app.receive(ServerEvent::Settled(6));
     let screen = render(&mut app, 68, 20);
     let rows: Vec<_> = screen.lines().map(str::trim_end).collect();
-    assert_eq!(&rows[3..7], &["", "You", "Make a change", ""]);
+    assert_eq!(&rows[2..6], &["", "You", "Make a change", ""]);
     assert!(rows.iter().any(|row| row.starts_with("┌ Approve write? ")));
     assert!(rows.iter().any(|row| row.starts_with("└")));
     assert_eq!(rows.last(), Some(&"› draft"));
@@ -1016,6 +1208,23 @@ async fn auto_approve_toggles_immediately_without_a_dialog() {
     assert_eq!(app.session.as_ref().unwrap().id, id);
     assert!(app.approvals.is_empty());
     server.abort();
+}
+
+#[test]
+fn wrapped_header_leaves_review_actions_visible_on_short_screens() {
+    let mut app = fixture();
+    start_chat(&mut app);
+    app.session.as_mut().unwrap().title = "A session title that needs a row".into();
+    app.options.model = "provider/long-model-name-here".into();
+    app.workspace.directory = Some("/projects/long-workspace-name".into());
+    app.receive(ServerEvent::Approval(Approval {
+        id: 1,
+        call: ToolCall::new("a", "read", json!({"path": "/external/private"})),
+        reason: None,
+    }));
+    let screen = render(&mut app, 36, 10);
+    assert!(screen.contains("Reading outside the workspace"));
+    assert!(screen.contains("[Deny Ctrl-N]"));
 }
 
 #[tokio::test]
@@ -1255,7 +1464,7 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
         let mut app = App::new(client.clone(), options, workspace.clone());
         app.show_sessions().await.unwrap();
         assert!(app.on_list());
-        assert!(render(&mut app, 96, 24).contains("Earlier work"));
+        assert!(render(&mut app, 96, 24).contains("No sessions yet"));
         assert_eq!(app.workspace.id, workspace.id);
         enter(&mut app, "/new").await;
         enter(&mut app, "Write notes").await;
@@ -1307,8 +1516,9 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
         let read_done = format!("✓ read • {}", notes.display());
         let read_denied = format!("✗ read • {}", notes.display());
         let rows: Vec<_> = chat.lines().map(str::trim_end).collect();
+        let start = rows.iter().position(|row| *row == "You").unwrap() - 1;
         assert_eq!(
-            &rows[3..15],
+            &rows[start..start + 12],
             &[
                 "",
                 "You",
@@ -1352,11 +1562,16 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
         app.handle(key(KeyCode::Left)).await.unwrap();
         assert!(app.on_list());
         assert!(!app.status_pending());
-        assert_eq!(app.sessions[0].0, workspace);
-        assert_eq!(app.sessions[1].0, other_space);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].workspace_id, workspace.id);
         let list = render(&mut app, 96, 24);
         assert!(!list.contains("Auto-approve"));
-        assert_eq!(app.session_rows, [(3, 0), (5, 1)]);
+        assert!(!list.contains("Earlier work"));
+        let row = list
+            .lines()
+            .position(|line| line.contains("Write notes"))
+            .unwrap();
+        assert_eq!(app.session_rows, [(row as u16, 0)]);
         app.handle(key(KeyCode::Enter)).await.unwrap();
         assert!(app.auto_approve());
         assert!(render(&mut app, 96, 24).contains("Done"));
@@ -1364,22 +1579,24 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
         assert!(!app.auto_approve());
         assert!(!client.sessions(workspace.id).await.unwrap()[0].auto_approve);
         enter(&mut app, "/back").await;
-        app.handle(key(KeyCode::Down)).await.unwrap();
+        enter(&mut app, "/workspaces").await;
+        enter(&mut app, &other_space.name).await;
+        assert!(render(&mut app, 96, 24).contains("Earlier work"));
         app.handle(key(KeyCode::Right)).await.unwrap();
         assert_eq!(app.thread, Some(main));
         assert_eq!(app.workspace, other_space);
         app.handle(key(KeyCode::Left)).await.unwrap();
-        assert_eq!(app.sessions[0].0, other_space);
+        assert_eq!(app.sessions[0].id, existing.id);
         type_text(&mut app, "x").await;
         assert!(render(&mut app, 64, 12).contains("Delete session?"));
         app.handle(key(KeyCode::Down)).await.unwrap();
         app.handle(key(KeyCode::Esc)).await.unwrap();
         assert_eq!(app.selected, 0);
-        assert_eq!(app.sessions.len(), 2);
+        assert_eq!(app.sessions.len(), 1);
         type_text(&mut app, "d").await;
         assert!(render(&mut app, 64, 12).contains("Earlier work"));
         type_text(&mut app, "y").await;
-        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions.is_empty());
         assert!(client.sessions(other_space.id).await.unwrap().is_empty());
         assert!(client.threads(existing.id).await.unwrap().is_empty());
         assert!(client.attach(main).await.is_err());
@@ -1400,31 +1617,31 @@ async fn session_policy_and_write_approval_round_trip_through_the_client() {
 }
 
 #[tokio::test]
-async fn computing_without_a_summary_is_not_expandable() {
+async fn computing_without_a_summary_disappears_on_commit_and_replay() {
     let mut app = fixture();
     start_chat(&mut app);
     let event = |kind| ServerEvent::Agent(AgentEvent::new(ThreadId(1), kind));
-    app.receive(event(EventKind::ReasoningRequested));
-    assert!(render(&mut app, 80, 20).contains("… computing"));
-    assert!(app.transcript.visible_toggles(20).next().is_none());
-    app.receive(event(EventKind::Committed {
-        content: Message::assistant("answer").with_usage(Usage {
+    let messages = [
+        Message::assistant("answer").with_usage(Usage {
             reasoning_tokens: Some(1284),
             ..Usage::default()
         }),
-    }));
+        Message::assistant("no reasoning"),
+    ];
+    for message in &messages {
+        app.receive(event(EventKind::ReasoningRequested));
+        assert!(render(&mut app, 80, 20).contains("… computing"));
+        assert!(app.transcript.visible_toggles(20).next().is_none());
+        app.receive(event(EventKind::Committed {
+            content: message.clone(),
+        }));
+        let screen = render(&mut app, 80, 20);
+        assert!(!screen.contains("computing"), "{screen}");
+    }
+    app.transcript.reset(History::from_messages(messages));
     let screen = render(&mut app, 80, 20);
-    assert!(
-        screen.lines().any(|line| line.trim() == "✓ computing"),
-        "{screen}"
-    );
-    assert_eq!(screen.matches("computing").count(), 1);
-    assert!(app.transcript.visible_toggles(20).next().is_none());
-    app.receive(event(EventKind::ReasoningRequested));
-    app.receive(event(EventKind::Committed {
-        content: Message::assistant("no reasoning"),
-    }));
-    assert_eq!(render(&mut app, 80, 20).matches("computing").count(), 1);
+    assert!(screen.contains("answer"));
+    assert!(!screen.contains("computing"), "{screen}");
 }
 
 #[tokio::test]
@@ -1871,16 +2088,13 @@ async fn compact_list_keeps_terminal_background_and_inline_commands() {
     use ratatui::style::Color;
 
     let mut app = fixture();
-    app.sessions.push((
-        app.workspace.clone(),
-        SessionInfo {
-            id: 1,
-            workspace_id: app.workspace.id,
-            main_thread_id: None,
-            title: "Review notes".into(),
-            auto_approve: false,
-        },
-    ));
+    app.sessions.push(SessionInfo {
+        id: 1,
+        workspace_id: app.workspace.id,
+        main_thread_id: None,
+        title: "Review notes".into(),
+        auto_approve: false,
+    });
     type_text(&mut app, "abc").await;
     app.handle(Event::Paste("hello".into())).await.unwrap();
     assert!(app.input.is_empty());
@@ -1902,22 +2116,19 @@ async fn compact_list_keeps_terminal_background_and_inline_commands() {
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let cells = terminal.backend().buffer().content();
     assert!(cells.iter().all(|cell| cell.bg == Color::Reset));
-    assert!(cells.iter().any(|cell| cell.fg == view::GOLD));
+    assert_eq!(cells[7].fg, view::ACCENT);
 }
 
 #[tokio::test]
 async fn deletion_dialog_matches_approval_controls_and_can_be_cancelled() {
     let mut app = fixture();
-    app.sessions.push((
-        app.workspace.clone(),
-        SessionInfo {
-            id: 1,
-            workspace_id: app.workspace.id,
-            main_thread_id: None,
-            title: "Review notes".into(),
-            auto_approve: false,
-        },
-    ));
+    app.sessions.push(SessionInfo {
+        id: 1,
+        workspace_id: app.workspace.id,
+        main_thread_id: None,
+        title: "Review notes".into(),
+        auto_approve: false,
+    });
     type_text(&mut app, "d").await;
     let screen = render(&mut app, 80, 20);
     assert!(screen.lines().any(|row| row.contains("┌ Delete session? ")));
